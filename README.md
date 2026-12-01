@@ -83,12 +83,13 @@ remove it with `x`, put the device back in pairing mode, and pair again from
 the scan picker.
 
 **The device is LE Audio only.** Some devices offer no classic A2DP at all.
-LE Audio needs `Experimental = true` and `KernelExperimental = true` under
-`[General]` in `/etc/bluetooth/main.conf` *and* a kernel that permits ISO
-sockets — note that several shipping kernels accept the config flag and
-still refuse the socket, in which case there is no way to route audio from
-that device until the kernel gains support. `--doctor` probes the socket
-directly rather than trusting the config, and tells you which case you're in.
+LE Audio needs three things: a kernel that permits ISO sockets,
+`Experimental = true` and `KernelExperimental = true` under `[General]` in
+`/etc/bluetooth/main.conf`, and a session manager with BAP support. `--doctor`
+probes the socket directly rather than trusting the config, so it can tell you
+when the kernel is the blocker. A kernel that passes is not proof the rest
+works: for an LE-Audio-only device, the check only goes green once a card for
+it actually exists. If none appears, pair the device's classic address instead.
 
 ## Build & install
 

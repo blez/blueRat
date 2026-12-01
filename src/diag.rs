@@ -38,7 +38,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const AF_BLUETOOTH: i32 = 31;
 const SOCK_SEQPACKET: i32 = 5;
 /// BTPROTO_ISO — the isochronous transport every LE Audio stream rides on.
-const BTPROTO_ISO: i32 = 6;
+/// 8 per the kernel's include/net/bluetooth/bluetooth.h. (6 is BTPROTO_HIDP,
+/// which rejects SOCK_SEQPACKET everywhere and so reads as "no ISO support"
+/// on every machine.)
+const BTPROTO_ISO: i32 = 8;
 
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
@@ -47,8 +50,11 @@ unsafe extern "C" {
 
 /// Can this kernel open an ISO socket? Enabling LE Audio in
 /// `/etc/bluetooth/main.conf` is not enough — the kernel must also accept the
-/// socket family, and several shipping kernels enable the feature flag while
-/// still refusing it. Probing is the only trustworthy answer.
+/// socket family, so probe rather than trust the config.
+///
+/// True is necessary, not sufficient: bluetoothd must also run with its
+/// experimental LE Audio support and the session manager must speak BAP.
+/// Only a bluez card for the device proves the whole chain works.
 pub fn iso_socket_available() -> bool {
     // Creating and immediately closing an unbound socket touches no hardware.
     unsafe {
@@ -142,6 +148,16 @@ fn spa_bluez_plugin() -> Option<String> {
     None
 }
 
+/// Last few path components — the full plugin path is too wide for the popup
+/// and the leading /usr/lib/<arch>/ carries no diagnostic value.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.rsplit('/').take(3).collect();
+    format!(
+        ".../{}",
+        parts.into_iter().rev().collect::<Vec<_>>().join("/")
+    )
+}
+
 /// Does PulseAudio proper have its bluez module loaded?
 fn pulse_bluez_module() -> bool {
     probe("pactl", &["list", "short", "modules"]).is_some_and(|o| o.contains("bluez5"))
@@ -203,11 +219,41 @@ impl Check {
         };
         into.push_str(&format!("  {glyph} {:<20} {}\n", self.label, self.value));
         if let Some(hint) = &self.hint {
-            for line in hint.lines() {
+            for line in wrap(hint, HINT_WIDTH) {
                 into.push_str(&format!("      → {line}\n"));
             }
         }
     }
+}
+
+/// Columns of hint text per line. With the "      → " prefix that keeps every
+/// report line within ~61 columns, so the content-sized details popup stays
+/// compact and `--doctor` fits an 80-column terminal. Hints are written as
+/// flowing prose and wrapped here, so they never break mid-word.
+const HINT_WIDTH: usize = 53;
+
+/// Greedy word wrap. Explicit newlines in the input start a new paragraph.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let extra = if line.is_empty() { 0 } else { 1 };
+            if !line.is_empty() && line.chars().count() + extra + word.chars().count() > width {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        // A word longer than the width still gets its own line rather than
+        // being dropped.
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// Everything the host report needs from the outside world. Gathering is
@@ -276,8 +322,8 @@ fn host_checks(p: &HostProbe) -> Vec<Check> {
         checks.push(Check::fail(
             "sound server",
             "pactl not found",
-            "Install pulseaudio-utils (or pipewire-pulse). Without it\n\
-             blueRat cannot route audio at all.",
+            "Install pulseaudio-utils (or pipewire-pulse). Without it blueRat \
+             cannot route audio at all.",
         ));
     } else {
         match &p.server {
@@ -285,8 +331,8 @@ fn host_checks(p: &HostProbe) -> Vec<Check> {
             None => checks.push(Check::fail(
                 "sound server",
                 "not responding",
-                "pactl is installed but no server answered. Is the user\n\
-                 session running (systemctl --user status pipewire)?",
+                "pactl is installed but no server answered. Is the user session \
+                 running? Check: systemctl --user status pipewire",
             )),
         }
 
@@ -301,36 +347,38 @@ fn host_checks(p: &HostProbe) -> Vec<Check> {
         } else if p.pulse_module {
             checks.push(Check::ok("bluez audio backend", "module-bluez5 loaded"));
         } else if let Some(path) = &p.spa_plugin {
-            checks.push(Check::ok("bluez audio backend", path.clone()));
+            checks.push(Check::ok("bluez audio backend", short_path(path)));
         } else if pipewire {
             checks.push(Check::warn(
                 "bluez audio backend",
                 "libspa-bluez5.so not found",
-                "PipeWire is running but its Bluetooth plugin was not found.\n\
-                 Install libspa-0.2-bluetooth (Debian/Ubuntu),\n\
-                 pipewire-audio (Fedora) or pipewire (Arch).\n\
-                 If it is installed somewhere unusual, set SPA_PLUGIN_DIR.",
+                "PipeWire is running but its Bluetooth plugin was not found. \
+                 Install libspa-0.2-bluetooth (Debian/Ubuntu), pipewire-audio \
+                 (Fedora) or pipewire (Arch). If it is installed somewhere \
+                 unusual, set SPA_PLUGIN_DIR.",
             ));
         } else {
             checks.push(Check::warn(
                 "bluez audio backend",
                 "not detected",
-                "No bluez audio module found. Bluetooth devices will connect\n\
-                 but never produce a sink.",
+                "No bluez audio module found. Bluetooth devices will connect but \
+                 never produce a sink.",
             ));
         }
     }
 
     if p.iso {
-        checks.push(Check::ok("LE Audio (ISO)", "supported"));
+        // Kernel side only — see `iso_socket_available`. Whether a given
+        // device actually plays is judged per device, by its card.
+        checks.push(Check::ok("LE Audio (ISO)", "kernel accepts ISO sockets"));
     } else {
         checks.push(Check::warn(
             "LE Audio (ISO)",
             "kernel refuses ISO sockets",
-            "Only affects LE-Audio-only devices; classic A2DP is unaffected.\n\
-             Needs Experimental=true and KernelExperimental=true in\n\
-             /etc/bluetooth/main.conf plus a kernel that allows ISO sockets\n\
-             — many shipping kernels enable the flag and still refuse them.",
+            "Only affects LE-Audio-only devices; classic A2DP is unaffected. \
+             Needs Experimental=true and KernelExperimental=true under [General] \
+             in /etc/bluetooth/main.conf, and a kernel built with ISO socket \
+             support.",
         ));
     }
 
@@ -352,25 +400,25 @@ fn device_checks(mac: &str) -> Vec<Check> {
         AddrKind::Random => checks.push(Check::warn(
             "address",
             "random (LE only)",
-            "A random address never carries classic audio. If this device\n\
-             also has a classic address, pair that one instead.",
+            "A random address never carries classic audio. If this device also \
+             has a classic address, pair that one instead.",
         )),
         AddrKind::Unknown => checks.push(Check::ok("address", "unknown")),
     }
 
+    // Looked up once: it is both its own row below and the only real proof
+    // that an LE-Audio-only device can play on this host.
+    let card = if info.connected {
+        audio::card_for(mac)
+    } else {
+        None
+    };
+
     match info.audio {
         AudioKind::Classic => checks.push(Check::ok("audio profile", "A2DP (classic)")),
-        AudioKind::LeAudioOnly if iso_socket_available() => {
-            checks.push(Check::ok("audio profile", "LE Audio (BAP)"))
+        AudioKind::LeAudioOnly => {
+            checks.push(le_audio_check(iso_socket_available(), card.is_some()))
         }
-        AudioKind::LeAudioOnly => checks.push(Check::fail(
-            "audio profile",
-            "LE Audio only",
-            "This device offers no classic A2DP, and this system cannot\n\
-             carry LE Audio — so it will connect but never play sound.\n\
-             Put it in pairing mode and pair its classic address instead\n\
-             (many earbuds expose a separate BR/EDR address).",
-        )),
         AudioKind::None => checks.push(Check::warn(
             "audio profile",
             "none advertised",
@@ -389,13 +437,13 @@ fn device_checks(mac: &str) -> Vec<Check> {
         return checks;
     }
 
-    match audio::card_for(mac) {
+    match card {
         Some(card) => checks.push(Check::ok("audio card", card)),
         None if info.audio.routable() => checks.push(Check::fail(
             "audio card",
             "missing",
-            "Connected, but the audio backend built no card for it. This is\n\
-             the bluez-backend or LE-Audio problem above, not the device.",
+            "Connected, but the audio backend built no card for it. That is the \
+             bluez-backend or LE-Audio problem above, not the device.",
         )),
         None => checks.push(Check::ok("audio card", "n/a (not an audio device)")),
     }
@@ -405,8 +453,8 @@ fn device_checks(mac: &str) -> Vec<Check> {
         None if info.audio.routable() => checks.push(Check::fail(
             "sink",
             "missing",
-            "Nothing to route audio to. If a card exists but no sink does,\n\
-             the selected profile failed to start — try `a` to switch it.",
+            "Nothing to route audio to. If a card exists but no sink does, the \
+             selected profile failed to start — press a to switch it.",
         )),
         None => checks.push(Check::ok("sink", "n/a")),
     }
@@ -416,6 +464,35 @@ fn device_checks(mac: &str) -> Vec<Check> {
     }
 
     checks
+}
+
+/// The "audio profile" row for a device that offers LE Audio and no A2DP.
+/// An ISO-capable kernel is only the first of three requirements, so the row
+/// goes green on the evidence of a card, never on the kernel probe alone.
+fn le_audio_check(iso: bool, card_present: bool) -> Check {
+    if !iso {
+        Check::fail(
+            "audio profile",
+            "LE Audio only",
+            "This device offers no classic A2DP, and this kernel cannot carry \
+             LE Audio — so it will connect but never play sound. Put it in \
+             pairing mode and pair its classic address instead; many earbuds \
+             expose a separate BR/EDR address.",
+        )
+    } else if card_present {
+        Check::ok("audio profile", "LE Audio (BAP)")
+    } else {
+        Check::warn(
+            "audio profile",
+            "LE Audio only",
+            "No classic A2DP, so it plays only if the whole LE Audio chain \
+             works. The kernel side is fine; bluetoothd must also run with \
+             Experimental=true ([General] in /etc/bluetooth/main.conf) and the \
+             session manager must support BAP. If no audio card appears once \
+             it is connected, pair its classic address instead; many earbuds \
+             expose a separate BR/EDR address.",
+        )
+    }
 }
 
 /// Full report. `device` is an optional (mac, name) to inspect on top of the
@@ -437,24 +514,41 @@ pub fn report(device: Option<(&str, &str)>) -> String {
 /// One-line explanation for a device that connected but produced no sink.
 /// This is what turns the silent failure into something the user can act on.
 pub fn routing_failure_hint(mac: &str, audio: AudioKind) -> String {
-    if audio == AudioKind::LeAudioOnly && !iso_socket_available() {
-        return "no audio sink: device is LE-Audio-only and this system has no \
-                ISO support — pair its classic address instead (d for details)"
-            .into();
+    routing_hint(
+        audio,
+        iso_socket_available(),
+        audio::sink_for(mac).is_some(),
+        audio::card_for(mac).is_some(),
+    )
+    .into()
+}
+
+/// The judging half of `routing_failure_hint`, separated from the probing so
+/// every branch can be tested on any machine.
+fn routing_hint(audio: AudioKind, iso: bool, sink: bool, card: bool) -> &'static str {
+    if audio == AudioKind::LeAudioOnly && !iso {
+        return "no audio sink: device is LE-Audio-only and this kernel has no \
+                ISO support — pair its classic address instead (d for details)";
     }
     // The sink exists, so routing failed at the last step rather than never
     // having anything to route to — a very different thing to go fix.
-    if audio::sink_for(mac).is_some() {
+    if sink {
         return "sink exists but could not be made the default output — another \
-                tool may be managing it (d for details)"
-            .into();
+                tool may be managing it (d for details)";
     }
-    if audio.routable() && audio::card_for(mac).is_none() {
+    // The kernel could carry it, yet nothing built a card. For an LE-only
+    // device that points at the LE Audio userspace, not at a missing bluez
+    // plugin — which is what the generic branch below would send them to fix.
+    if audio == AudioKind::LeAudioOnly && !card {
+        return "no audio sink: device is LE-Audio-only and no LE Audio card \
+                appeared — bluetoothd needs Experimental=true and the session \
+                manager BAP support, or pair its classic address (d for details)";
+    }
+    if audio.routable() && !card {
         return "no audio sink: the audio backend built no card — bluez plugin \
-                missing? (d for details)"
-            .into();
+                missing? (d for details)";
     }
-    "no audio sink appeared — audio stays on the current output (d for details)".into()
+    "no audio sink appeared — audio stays on the current output (d for details)"
 }
 
 #[cfg(test)]
@@ -496,6 +590,8 @@ mod tests {
         assert!(text.contains("✓ sound server"));
         assert!(text.contains("✓ bluez audio backend"));
         assert!(text.contains("✓ LE Audio (ISO)"));
+        // The host row vouches for the kernel only, not for LE Audio as a whole.
+        assert!(text.contains("kernel accepts ISO sockets"));
     }
 
     #[test]
@@ -576,12 +672,94 @@ mod tests {
 
     #[test]
     fn hint_calls_out_le_audio_devices() {
-        // On a host with ISO support this device would be fine, so only assert
-        // the branch that does not depend on the machine running the test.
-        if !iso_socket_available() {
-            let hint = routing_failure_hint("AA:BB:CC:DD:EE:FF", AudioKind::LeAudioOnly);
-            assert!(hint.contains("classic address"));
+        // No kernel support: nothing userspace can do, so only the workaround.
+        let hint = routing_hint(AudioKind::LeAudioOnly, false, false, false);
+        assert!(hint.contains("no ISO support"));
+        assert!(hint.contains("classic address"));
+    }
+
+    #[test]
+    fn le_only_device_with_iso_but_no_card_is_not_blamed_on_the_plugin() {
+        // An ISO-capable kernel is not a working LE Audio stack. Sending this
+        // user to reinstall the bluez plugin would be the wrong errand.
+        let hint = routing_hint(AudioKind::LeAudioOnly, true, false, false);
+        assert!(hint.contains("Experimental=true"));
+        assert!(hint.contains("classic address"));
+        assert!(!hint.contains("plugin"));
+    }
+
+    #[test]
+    fn classic_device_without_a_card_still_points_at_the_plugin() {
+        let hint = routing_hint(AudioKind::Classic, true, false, false);
+        assert!(hint.contains("bluez plugin"));
+    }
+
+    #[test]
+    fn an_existing_sink_is_a_routing_problem_whatever_the_transport() {
+        for kind in [AudioKind::Classic, AudioKind::LeAudioOnly] {
+            assert!(routing_hint(kind, true, true, true).contains("sink exists"));
         }
+    }
+
+    #[test]
+    fn le_audio_row_is_green_only_on_the_evidence_of_a_card() {
+        // The kernel probe alone must never produce a green row: it says
+        // nothing about bluetoothd or the session manager.
+        // Asserted on the checks themselves: rendered hints are word-wrapped,
+        // which can split a phrase across lines.
+        let unproven = le_audio_check(true, false);
+        assert!(unproven.ok == Status::Warn);
+        let hint = unproven.hint.as_deref().unwrap();
+        assert!(hint.contains("Experimental=true"));
+        assert!(hint.contains("classic address"));
+
+        let working = le_audio_check(true, true);
+        assert!(working.ok == Status::Ok);
+        assert_eq!(working.value, "LE Audio (BAP)");
+
+        let no_kernel = le_audio_check(false, false);
+        assert!(no_kernel.ok == Status::Fail);
+        assert!(
+            no_kernel
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("classic address")
+        );
+    }
+
+    #[test]
+    fn hints_wrap_inside_the_popup() {
+        let long = "This device offers no classic A2DP, and this system cannot carry \
+                    LE Audio — so it will connect but never play sound.";
+        let lines = wrap(long, HINT_WIDTH);
+        assert!(lines.len() > 1);
+        for l in &lines {
+            assert!(l.chars().count() <= HINT_WIDTH, "too wide: {l:?}");
+        }
+        // No text is lost to wrapping.
+        assert_eq!(
+            lines.join(" "),
+            long.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+    }
+
+    #[test]
+    fn wrap_keeps_overlong_words() {
+        let lines = wrap(
+            "short /a/very/long/path/that/exceeds/the/width/entirely end",
+            10,
+        );
+        assert!(lines.iter().any(|l| l.contains("/a/very/long")));
+        assert!(lines.last().unwrap().contains("end"));
+    }
+
+    #[test]
+    fn shortens_plugin_paths() {
+        assert_eq!(
+            short_path("/usr/lib/x86_64-linux-gnu/spa-0.2/bluez5/libspa-bluez5.so"),
+            ".../spa-0.2/bluez5/libspa-bluez5.so"
+        );
     }
 
     #[test]

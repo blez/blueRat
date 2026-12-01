@@ -673,9 +673,16 @@ pub fn remove(mac: &str) -> bool {
 }
 
 /// "Device <MAC> <name>" → (mac, name). Other lines → None.
+///
+/// bluetoothctl colors some entries (a connected device comes back wrapped in
+/// a grey SGR pair), so the escapes have to go before the prefix match — an
+/// unstripped line fails `strip_prefix` and the device silently disappears
+/// from the list.
 fn parse_device_line(line: &str) -> Option<(String, String)> {
-    let rest = line.strip_prefix("Device ")?;
+    let clean = strip_ansi(line);
+    let rest = clean.trim().strip_prefix("Device ")?;
     let (mac, name) = rest.split_once(' ')?;
+    let name = name.trim();
     if mac.is_empty() || name.is_empty() {
         return None;
     }
@@ -706,6 +713,20 @@ mod tests {
             parse_device_line("Device 11:22:33:44:55:66 My Cool Speaker"),
             Some(("11:22:33:44:55:66".into(), "My Cool Speaker".into()))
         );
+    }
+
+    /// bluetoothctl dims connected devices; before this was handled they were
+    /// dropped from the paired list entirely — the device you most want to see
+    /// was the one that vanished.
+    #[test]
+    fn parses_colored_device_line() {
+        assert_eq!(
+            parse_device_line("\x1b[1;30mDevice A0:B0:BD:F3:BA:41 Pavel's Buds3 Pro\x1b[0m"),
+            Some(("A0:B0:BD:F3:BA:41".into(), "Pavel's Buds3 Pro".into()))
+        );
+        assert!(has_device_lines(
+            "\x1b[1;30mDevice A0:B0:BD:F3:BA:41 Buds\x1b[0m"
+        ));
     }
 
     #[test]
