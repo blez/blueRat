@@ -6,6 +6,7 @@
 //! highlights, burnt-orange prompt accents, green for connected.
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -29,6 +30,11 @@ const ORANGE: Color = Color::Rgb(0xff, 0x8c, 0x4a); // keys, prompt ❯, busy
 const GREEN: Color = Color::Rgb(0x5f, 0xd7, 0x84); // connected / success
 const RED: Color = Color::Rgb(0xf2, 0x6d, 0x6d); // destructive / failure
 const SEL_BG: Color = Color::Rgb(0x2e, 0x54, 0x80); // selection bar
+/// The canvas. blueRat paints its own instead of inheriting the terminal's:
+/// every colour above is tuned for a black backdrop, and on a terminal with a
+/// tinted or light default (GNOME Terminal's aubergine, any light theme) the
+/// same palette turns muddy or unreadable.
+const INK: Color = Color::Rgb(0x00, 0x00, 0x00);
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -559,6 +565,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(rows[start..end].to_vec()).block(block), area);
     }
+
+    // Last of all, so it also covers popups (`Clear` resets their cells).
+    paint_background(frame.buffer_mut());
+}
+
+/// Give every cell that still has the terminal's default background the app's
+/// own. Done as one pass over the finished frame rather than per widget, so a
+/// new popup cannot forget it; cells that set a background on purpose (the
+/// selection bar) are left alone.
+///
+/// A default *foreground* goes too: once the canvas is ours, the terminal's
+/// text colour is a guess — on a light theme it is dark, and dark on black is
+/// invisible (the scrollbar arrows were the one widget drawn that way).
+fn paint_background(buf: &mut Buffer) {
+    for cell in buf.content.iter_mut() {
+        if cell.bg == Color::Reset {
+            cell.bg = INK;
+        }
+        if cell.fg == Color::Reset {
+            cell.fg = TEXT;
+        }
+    }
 }
 
 fn tone_style(tone: Tone) -> Style {
@@ -731,6 +759,108 @@ fn center(area: Rect, width: u16, height: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// Render one frame and return every background colour that appears.
+    /// Also checks, for every frame any test renders, that no cell is left
+    /// on the terminal's default foreground.
+    fn backgrounds(app: &mut App, w: u16, h: u16) -> Vec<Color> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let mut seen: Vec<Color> = Vec::new();
+        for cell in term.backend().buffer().content.iter() {
+            assert_ne!(cell.fg, Color::Reset, "default foreground at {w}x{h}");
+            if !seen.contains(&cell.bg) {
+                seen.push(cell.bg);
+            }
+        }
+        seen
+    }
+
+    /// More devices than rows, so the scrollbar — the widget that used to be
+    /// drawn in the terminal's own foreground — is on screen.
+    #[test]
+    fn a_scrolling_list_leaves_no_terminal_colours() {
+        let mut app = App::new();
+        app.handle_msg(crate::worker::Msg::Devices(
+            (0..40u8)
+                .map(|i| crate::bt::Device {
+                    mac: format!("AA:BB:CC:DD:EE:{i:02X}"),
+                    name: format!("Device {i}"),
+                    connected: i == 0,
+                    trusted: false,
+                    battery: None,
+                })
+                .collect(),
+        ));
+        app.push_log("something happened".into(), Tone::Warn);
+        app.begin("Working…");
+        for (w, h) in [(120, 12), (70, 12)] {
+            let seen = backgrounds(&mut app, w, h);
+            assert!(seen.iter().all(|c| *c == INK || *c == SEL_BG), "{seen:?}");
+        }
+    }
+
+    fn app_with_device() -> App {
+        let mut app = App::new();
+        app.handle_msg(crate::worker::Msg::Devices(vec![crate::bt::Device {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            name: "Fake Headphones".into(),
+            connected: true,
+            trusted: true,
+            battery: Some(80),
+        }]));
+        app
+    }
+
+    #[test]
+    fn no_cell_is_left_on_the_terminal_background() {
+        // Wide (side log) and narrow (bottom log) layouts, plus every popup:
+        // popups are drawn over `Clear`, which is where a per-widget
+        // background would get forgotten.
+        let views: Vec<fn() -> View> = vec![
+            || View::DeviceList,
+            || View::ScanResults {
+                items: Vec::new(),
+                selected: 0,
+            },
+            || View::ConfirmRemove {
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                name: "Fake Headphones".into(),
+            },
+            || View::Details {
+                name: "Fake Headphones".into(),
+                text: "Device AA:BB:CC:DD:EE:FF (public)\n\tPaired: yes\n".into(),
+                scroll: 0,
+            },
+            || View::PairPrompt {
+                pin: true,
+                passkey: String::new(),
+                input: String::new(),
+            },
+        ];
+        for (w, h) in [(120, 30), (70, 24)] {
+            for make in &views {
+                for help in [false, true] {
+                    let mut app = app_with_device();
+                    app.view = make();
+                    app.help = help;
+                    let seen = backgrounds(&mut app, w, h);
+                    assert!(
+                        seen.iter().all(|c| *c == INK || *c == SEL_BG),
+                        "unexpected background at {w}x{h}: {seen:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selection_bar_keeps_its_own_background() {
+        let mut app = app_with_device();
+        assert!(backgrounds(&mut app, 120, 30).contains(&SEL_BG));
+    }
 
     fn keys(sel: &[&Hint]) -> Vec<&'static str> {
         sel.iter().map(|h| h.key).collect()
