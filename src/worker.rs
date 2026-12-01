@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use crate::bt::{self, AudioKind, Device, Discovered, PairEvent};
+use crate::bt::{self, AudioKind, Device, Discovered, PairEvent, ToggleAction};
 use crate::{audio, diag};
 
 pub enum Cmd {
@@ -93,6 +93,9 @@ pub enum Msg {
 
 pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, audio_available: bool) {
     thread::spawn(move || {
+        // MAC of the device whose audio the last Enter tried and failed to
+        // bring up; the next Enter on it disconnects instead of retrying.
+        let mut audio_gave_up: Option<String> = None;
         // Sends fail only when the UI is gone; then we just stop.
         while let Ok(cmd) = rx.recv() {
             // A stray reply with no pairing in progress is a no-op and must
@@ -100,7 +103,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, audio_available: bool) {
             if matches!(cmd, Cmd::PairReply(_)) {
                 continue;
             }
-            let ok = run(cmd, &rx, &tx, audio_available);
+            let ok = run(cmd, &rx, &tx, audio_available, &mut audio_gave_up);
             // Refresh the list after every op; retry once so a transient
             // bluetoothd hiccup doesn't leave a stale list behind a
             // just-successful operation.
@@ -110,6 +113,14 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, audio_available: bool) {
             });
             match devices {
                 Ok(devices) => {
+                    // The "Enter again to disconnect" promise is about the
+                    // link that failed. Once that device has dropped, a later
+                    // reconnect deserves a fresh attempt at its audio.
+                    if let Some(mac) = &audio_gave_up
+                        && !devices.iter().any(|d| d.connected && &d.mac == mac)
+                    {
+                        audio_gave_up = None;
+                    }
                     let _ = tx.send(Msg::Devices(devices));
                 }
                 Err(e) => {
@@ -128,21 +139,28 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, audio_available: bool) {
 }
 
 /// Returns false when the UI side hung up.
-fn run(cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Msg>, audio_available: bool) -> bool {
+fn run(
+    cmd: Cmd,
+    rx: &Receiver<Cmd>,
+    tx: &Sender<Msg>,
+    audio_available: bool,
+    audio_gave_up: &mut Option<String>,
+) -> bool {
     let status = |s: String, t: Tone| tx.send(Msg::Status(s, t)).is_ok();
     let progress = |s: String| {
         let _ = tx.send(Msg::Progress(s));
     };
     // Routing failure used to be silent, which is exactly the confusing case:
     // the device connects, nothing is said, and sound keeps coming out of the
-    // speakers. Always report the outcome, and explain a failure.
-    let route = |mac: &str, kind: AudioKind| {
+    // speakers. Always report the outcome, and explain a failure. Returns
+    // whether audio ended up on the device.
+    let route = |mac: &str, kind: AudioKind| -> bool {
         if !audio_available {
             let _ = tx.send(Msg::Status(
                 "Connected, but audio cannot be routed ('pactl' not found)".into(),
                 Tone::Warn,
             ));
-            return;
+            return false;
         }
         // An LE-Audio-only device cannot grow a sink on a host whose kernel
         // refuses ISO sockets. Say so now rather than after an 8s poll that
@@ -152,17 +170,19 @@ fn run(cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Msg>, audio_available: bool) ->
                 diag::routing_failure_hint(mac, kind),
                 Tone::Warn,
             ));
-            return;
+            return false;
         }
         if audio::route_audio(mac, |s| {
             let _ = tx.send(Msg::Progress(s));
         }) {
             let _ = tx.send(Msg::Status("Audio routed".into(), Tone::Ok));
+            true
         } else {
             let _ = tx.send(Msg::Status(
                 diag::routing_failure_hint(mac, kind),
                 Tone::Warn,
             ));
+            false
         }
     };
 
@@ -189,27 +209,84 @@ fn run(cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Msg>, audio_available: bool) ->
                     return true;
                 }
             };
-            if info.connected {
-                progress(format!("Disconnecting {name}…"));
-                if bt::disconnect(&mac) {
-                    status(format!("Disconnected {name}"), Tone::Ok);
-                } else {
-                    status(format!("Failed to disconnect {name}"), Tone::Err);
-                }
+            // "Connected" is not "audio connected": BlueZ counts any link,
+            // so for classic audio devices ask its object tree as well. One
+            // extra subprocess, and only for devices that offer A2DP.
+            let link = if info.audio == AudioKind::Classic {
+                bt::audio_link(&mac)
             } else {
-                progress(format!("Connecting {name}…"));
-                if bt::connect(&mac) {
-                    // Only audio devices grow a sink — don't make mice
-                    // and keyboards wait through the 8s sink poll.
-                    if info.audio.routable() {
-                        route(&mac, info.audio);
+                None
+            };
+            // One-shot, and only for the device it was made about: Enter on
+            // another device in between must not use the promise up.
+            let gave_up = audio_gave_up.as_deref() == Some(mac.as_str());
+            if gave_up {
+                *audio_gave_up = None;
+            }
+            // Without pactl nothing can be routed, so there is no audio to
+            // "finish connecting" — keep Enter a plain toggle.
+            let skip_audio = gave_up || !audio_available;
+            match bt::toggle_action(info.connected, info.audio, link.as_ref(), skip_audio) {
+                ToggleAction::Disconnect => {
+                    progress(format!("Disconnecting {name}…"));
+                    if bt::disconnect(&mac) {
+                        status(format!("Disconnected {name}"), Tone::Ok);
+                    } else {
+                        status(format!("Failed to disconnect {name}"), Tone::Err);
                     }
-                    status(format!("Connected {name}"), Tone::Ok);
-                } else {
-                    status(
-                        "Connect failed (is the device on / out of the case?)".into(),
-                        Tone::Err,
-                    );
+                }
+                ToggleAction::Connect => {
+                    progress(format!("Connecting {name}…"));
+                    match bt::connect_for(&mac, info.audio, link.as_ref()) {
+                        Ok(()) => {
+                            // Only audio devices grow a sink — don't make mice
+                            // and keyboards wait through the 8s sink poll.
+                            if !info.audio.routable() || route(&mac, info.audio) {
+                                status(format!("Connected {name}"), Tone::Ok);
+                            } else {
+                                // The reason is the warning just above; don't
+                                // end on a green line that contradicts it.
+                                status(format!("Connected {name}, but without audio"), Tone::Warn);
+                            }
+                        }
+                        Err(e) => {
+                            status(format!("Connect failed ({e})"), Tone::Err);
+                        }
+                    }
+                }
+                ToggleAction::ConnectAudio => {
+                    // toggle_action only returns this with a link in hand.
+                    let Some(link) = link.as_ref() else {
+                        return true;
+                    };
+                    progress(format!(
+                        "{name} is connected without audio — connecting A2DP…"
+                    ));
+                    let up = match bt::connect_a2dp(link, &mac) {
+                        Ok(()) => {
+                            let routed = route(&mac, info.audio);
+                            if routed {
+                                status(format!("Connected audio for {name}"), Tone::Ok);
+                            }
+                            routed
+                        }
+                        Err(e) => {
+                            status(
+                                format!("{name}: audio profile would not connect ({e})"),
+                                Tone::Warn,
+                            );
+                            false
+                        }
+                    };
+                    if !up {
+                        // Keep the device disconnectable: the next Enter on
+                        // it drops the link instead of trying this again.
+                        *audio_gave_up = Some(mac.clone());
+                        status(
+                            format!("{name} is still connected — Enter again to disconnect"),
+                            Tone::Info,
+                        );
+                    }
                 }
             }
         }
@@ -362,17 +439,47 @@ fn run(cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Msg>, audio_available: bool) ->
             };
             bt::trust(&mac);
             progress(format!("Connecting {name}…"));
-            if bt::connect(&mac) {
-                let kind = bt::info(&mac).map(|i| i.audio).unwrap_or_default();
-                if kind.routable() {
-                    route(&mac, kind);
-                }
-                status(format!("Paired & connected {name}"), Tone::Ok);
+            // Read the audio kind before connecting, not after: it decides
+            // *how* to connect (see `bt::connect_a2dp`).
+            let mut kind = bt::info(&mac).map(|i| i.audio).unwrap_or_default();
+            let link = if kind == AudioKind::Classic {
+                bt::audio_link(&mac)
             } else {
-                status(
-                    format!("Paired {name}, but connect failed — press Enter on it to retry"),
-                    Tone::Warn,
-                );
+                None
+            };
+            match bt::connect_for(&mac, kind, link.as_ref()) {
+                Ok(()) => {
+                    // A just-paired device may not have had its services
+                    // resolved yet, in which case it looked like a non-audio
+                    // device and got a plain connect. Look again now that it
+                    // is connected, and bring A2DP up if it turns out to
+                    // have one.
+                    if kind != AudioKind::Classic {
+                        kind = bt::info(&mac).map(|i| i.audio).unwrap_or(kind);
+                        if kind == AudioKind::Classic
+                            && let Some(link) = bt::audio_link(&mac)
+                            && !link.transport
+                        {
+                            let _ = bt::connect_a2dp(&link, &mac);
+                        }
+                    }
+                    if !kind.routable() || route(&mac, kind) {
+                        status(format!("Paired & connected {name}"), Tone::Ok);
+                    } else {
+                        status(
+                            format!("Paired & connected {name}, but without audio"),
+                            Tone::Warn,
+                        );
+                    }
+                }
+                Err(e) => {
+                    status(
+                        format!(
+                            "Paired {name}, but connect failed ({e}) — press Enter on it to retry"
+                        ),
+                        Tone::Warn,
+                    );
+                }
             }
         }
         Cmd::ToggleTrust { mac } => {

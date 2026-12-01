@@ -93,7 +93,14 @@ static CHILD_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Run bluetoothctl with args; returns (exit success, stdout, stderr).
 fn btctl(args: &[&str]) -> (bool, String, String) {
-    let child = Command::new("bluetoothctl")
+    run("bluetoothctl", args)
+}
+
+/// Run a helper to completion as the worker's tracked child, so quitting
+/// kills it instead of orphaning a call that is still paging a device.
+/// Returns (exit success, stdout, stderr).
+fn run(bin: &str, args: &[&str]) -> (bool, String, String) {
+    let child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -652,6 +659,206 @@ pub fn connect(mac: &str) -> bool {
     btctl(&["connect", mac]).0
 }
 
+/// A2DP Audio Sink — the profile that carries classic playback.
+const A2DP_SINK_UUID: &str = "0000110b-0000-1000-8000-00805f9b34fb";
+/// Hands-Free — the profile behind a headset's microphone mode.
+const HFP_UUID: &str = "0000111e-0000-1000-8000-00805f9b34fb";
+
+/// What BlueZ's object tree says about one device's audio link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioLink {
+    /// D-Bus object path, e.g. `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`.
+    pub path: String,
+    /// A media transport exists, i.e. an audio profile is really connected.
+    /// "Connected" alone does not say that: any link counts, including an
+    /// LE one or another app's serial connection.
+    pub transport: bool,
+}
+
+/// Look a device up in BlueZ's object tree. None when `busctl` is missing or
+/// the device is unknown — callers then fall back to plain `bluetoothctl`.
+pub fn audio_link(mac: &str) -> Option<AudioLink> {
+    let (ok, out, _) = run("busctl", &["--system", "--list", "tree", "org.bluez"]);
+    if !ok {
+        return None;
+    }
+    parse_audio_link(&out, mac)
+}
+
+/// From `busctl --list tree org.bluez` (one object path per line).
+fn parse_audio_link(tree: &str, mac: &str) -> Option<AudioLink> {
+    let node = format!("dev_{}", mac.replace(':', "_").to_ascii_uppercase());
+    // Exact last component: `dev_…_41` must not match a path that merely
+    // contains it.
+    let mut links = tree
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.rsplit('/').next() == Some(node.as_str()))
+        .map(|path| {
+            let below = format!("{path}/");
+            let transport = tree.lines().map(str::trim).any(|l| {
+                l.strip_prefix(&below)
+                    .and_then(|rest| rest.rsplit('/').next())
+                    .is_some_and(is_transport_node)
+            });
+            AudioLink {
+                path: path.to_string(),
+                transport,
+            }
+        });
+    // A device known to two adapters has a node under each; the one with a
+    // transport is the live one. Otherwise the first, as bluetoothctl lists.
+    let first = links.next()?;
+    if first.transport {
+        return Some(first);
+    }
+    Some(links.find(|l| l.transport).unwrap_or(first))
+}
+
+/// Media transports are published as `fd<N>` under the device (or under one
+/// of its `sep<N>` endpoints).
+fn is_transport_node(node: &str) -> bool {
+    node.strip_prefix("fd")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Connect a device's A2DP profile by name rather than "the device".
+///
+/// Plain `bluetoothctl connect` lets BlueZ pick the radio, and for dual-mode
+/// earbuds that also advertise LE Audio it picks LE — which connects fine and
+/// carries no A2DP, so no sink ever appears. A profile connect always goes
+/// over classic Bluetooth. bluetoothctl has no command for it, hence busctl.
+pub fn connect_a2dp(link: &AudioLink, mac: &str) -> Result<(), String> {
+    if let Err(reason) = connect_profile(&link.path, A2DP_SINK_UUID) {
+        // BlueZ refuses a second attempt while one is under way (it often
+        // starts its own right after pairing). What matters is whether audio
+        // came up, so give that attempt time to land before calling it.
+        let mut up = false;
+        if is_transient_connect_error(&reason) {
+            for _ in 0..8 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if audio_link(mac).is_some_and(|l| l.transport) {
+                    up = true;
+                    break;
+                }
+            }
+        }
+        if !up {
+            return Err(reason);
+        }
+    }
+    // A profile connect brings up that profile only, where a plain connect
+    // asked for all of them. Most headsets open hands-free themselves; ask
+    // anyway so the microphone profile is there for the `a` toggle. Best
+    // effort: speakers have no such profile, and that is not a failure.
+    let _ = connect_profile(&link.path, HFP_UUID);
+    Ok(())
+}
+
+/// `Device1.ConnectProfile` on one device object. Err carries BlueZ's reason.
+fn connect_profile(path: &str, uuid: &str) -> Result<(), String> {
+    let (ok, out, err) = run(
+        "busctl",
+        &[
+            "--system",
+            "call",
+            "org.bluez",
+            path,
+            "org.bluez.Device1",
+            "ConnectProfile",
+            "s",
+            uuid,
+        ],
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(connect_failure_reason(&err, &out))
+    }
+}
+
+/// "Call failed: br-connection-busy" → "br-connection-busy", with a plain
+/// hint for the one reason that has an obvious remedy.
+fn connect_failure_reason(stderr: &str, stdout: &str) -> String {
+    let raw = [stderr, stdout]
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("busctl call failed");
+    let reason = raw.strip_prefix("Call failed: ").unwrap_or(raw).trim();
+    if reason.eq_ignore_ascii_case("Host is down") {
+        return "device not reachable — is it on / out of the case?".into();
+    }
+    reason.to_string()
+}
+
+fn is_transient_connect_error(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("busy") || r.contains("progress") || r.contains("already")
+}
+
+/// The *host* cannot do A2DP at all (no audio backend registered an
+/// endpoint) — as opposed to this attempt at it failing.
+fn is_profile_unavailable(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("profile-unavailable") || r.contains("notavailable") || r.contains("not available")
+}
+
+/// Connect a device the way that yields working audio: the A2DP profile for
+/// classic audio devices when BlueZ's tree is reachable, plain `connect`
+/// otherwise.
+///
+/// A failed profile connect is *not* retried as a plain connect — that is
+/// exactly what opens the audio-less LE link. The one exception is a host
+/// that cannot do A2DP at all (no audio backend): there the device should
+/// still connect, so the routing step can say what is missing.
+pub fn connect_for(mac: &str, audio: AudioKind, link: Option<&AudioLink>) -> Result<(), String> {
+    if audio == AudioKind::Classic
+        && let Some(link) = link
+    {
+        match connect_a2dp(link, mac) {
+            Err(reason) if is_profile_unavailable(&reason) => {}
+            other => return other,
+        }
+    }
+    if connect(mac) {
+        Ok(())
+    } else {
+        Err("is the device on / out of the case?".into())
+    }
+}
+
+/// What Enter should do to a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleAction {
+    Connect,
+    Disconnect,
+    /// Connected, offers A2DP, yet no audio transport exists: finish the
+    /// job instead of tearing down a link the user wanted audio from.
+    ConnectAudio,
+}
+
+/// `skip_audio`: don't offer to bring audio up — either the previous Enter on
+/// this device already tried and failed, or the host cannot route audio at
+/// all. Enter must then disconnect; otherwise a device whose audio can never
+/// come up would be impossible to disconnect.
+pub fn toggle_action(
+    connected: bool,
+    audio: AudioKind,
+    link: Option<&AudioLink>,
+    skip_audio: bool,
+) -> ToggleAction {
+    if !connected {
+        return ToggleAction::Connect;
+    }
+    let audio_missing = audio == AudioKind::Classic && link.is_some_and(|l| !l.transport);
+    if audio_missing && !skip_audio {
+        ToggleAction::ConnectAudio
+    } else {
+        ToggleAction::Disconnect
+    }
+}
+
 pub fn disconnect(mac: &str) -> bool {
     btctl(&["disconnect", mac]).0
 }
@@ -698,6 +905,125 @@ fn name_is_mac(name: &str, mac: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TREE: &str = "/org/bluez\n\
+        /org/bluez/hci0\n\
+        /org/bluez/hci0/dev_78_C1_1D_12_D4_96\n\
+        /org/bluez/hci0/dev_A0_B0_BD_F3_BA_41\n\
+        /org/bluez/hci0/dev_A0_B0_BD_F3_BA_41/sep1\n\
+        /org/bluez/hci0/dev_A0_B0_BD_F3_BA_41/sep1/fd0\n\
+        /org/bluez/hci0/dev_A0_B0_BD_F3_BA_41/sep2\n\
+        /org/bluez/hci0/set_f3bdb0a07ebaf3bdb0a041baf3bdb0a0\n";
+
+    #[test]
+    fn finds_a_device_and_its_transport_in_the_tree() {
+        // Captured with A2DP up: sep1 carries the transport.
+        let link = parse_audio_link(TREE, "A0:B0:BD:F3:BA:41").unwrap();
+        assert_eq!(link.path, "/org/bluez/hci0/dev_A0_B0_BD_F3_BA_41");
+        assert!(link.transport);
+        // bluetoothctl prints MACs upper-case, but don't depend on it.
+        assert!(parse_audio_link(TREE, "a0:b0:bd:f3:ba:41").is_some());
+    }
+
+    #[test]
+    fn a_connected_device_without_endpoints_has_no_transport() {
+        // The reported failure: BlueZ says Connected, the tree has the bare
+        // device node and nothing under it.
+        let link = parse_audio_link(TREE, "78:C1:1D:12:D4:96").unwrap();
+        assert!(!link.transport);
+        assert_eq!(parse_audio_link(TREE, "00:00:00:00:00:00"), None);
+    }
+
+    #[test]
+    fn prefers_the_adapter_that_carries_the_audio() {
+        // Known to both adapters, playing on the second: the stale hci0 node
+        // must not make a working device look audio-less.
+        let tree = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF\n\
+                    /org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF\n\
+                    /org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF/sep1/fd0\n";
+        let link = parse_audio_link(tree, "AA:BB:CC:DD:EE:FF").unwrap();
+        assert_eq!(link.path, "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF");
+        assert!(link.transport);
+    }
+
+    #[test]
+    fn endpoints_alone_are_not_a_transport() {
+        let tree = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF\n\
+                    /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/sep1\n\
+                    /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/fdx\n\
+                    /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF_2/fd0\n";
+        let link = parse_audio_link(tree, "AA:BB:CC:DD:EE:FF").unwrap();
+        assert!(!link.transport, "another device's fd0 must not count");
+        assert!(is_transport_node("fd12"));
+        assert!(!is_transport_node("fd"));
+    }
+
+    fn link(transport: bool) -> AudioLink {
+        AudioLink {
+            path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(),
+            transport,
+        }
+    }
+
+    #[test]
+    fn enter_finishes_an_audio_less_connection_instead_of_dropping_it() {
+        use ToggleAction::*;
+        let (no_audio, with_audio) = (link(false), link(true));
+        assert_eq!(
+            toggle_action(true, AudioKind::Classic, Some(&no_audio), false),
+            ConnectAudio
+        );
+        // Audio is up: Enter is a plain disconnect again.
+        assert_eq!(
+            toggle_action(true, AudioKind::Classic, Some(&with_audio), false),
+            Disconnect
+        );
+        // The last attempt failed: the device must stay disconnectable.
+        assert_eq!(
+            toggle_action(true, AudioKind::Classic, Some(&no_audio), true),
+            Disconnect
+        );
+        // No tree (no busctl): nothing to judge by, so the old toggle.
+        assert_eq!(
+            toggle_action(true, AudioKind::Classic, None, false),
+            Disconnect
+        );
+        // Mice and LE-only devices never get the A2DP treatment.
+        assert_eq!(
+            toggle_action(true, AudioKind::None, Some(&no_audio), false),
+            Disconnect
+        );
+        assert_eq!(
+            toggle_action(true, AudioKind::LeAudioOnly, Some(&no_audio), false),
+            Disconnect
+        );
+        assert_eq!(
+            toggle_action(false, AudioKind::Classic, Some(&no_audio), true),
+            Connect
+        );
+    }
+
+    #[test]
+    fn explains_profile_connect_failures() {
+        assert_eq!(
+            connect_failure_reason("Call failed: br-connection-busy\n", ""),
+            "br-connection-busy"
+        );
+        assert!(
+            connect_failure_reason("Call failed: Host is down\n", "").contains("out of the case")
+        );
+        // An empty failure must not be blamed on a tool that never ran.
+        assert_eq!(connect_failure_reason("", " \n"), "busctl call failed");
+        // No audio backend on the host: connect anyway, by other means.
+        assert!(is_profile_unavailable("br-connection-profile-unavailable"));
+        assert!(!is_profile_unavailable("br-connection-busy"));
+        assert!(!is_profile_unavailable("Host is down"));
+        assert!(is_transient_connect_error("br-connection-busy"));
+        assert!(is_transient_connect_error("Operation already in progress"));
+        assert!(!is_transient_connect_error(
+            "br-connection-profile-unavailable"
+        ));
+    }
 
     #[test]
     fn parses_device_line() {

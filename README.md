@@ -51,6 +51,8 @@ important chips drop out, and `?` opens the full list.
 
 - `bluetoothctl` (bluez) — required
 - `pactl` (pulseaudio-utils / pipewire-pulse) — optional, for audio routing
+- `busctl` (systemd) — optional, used to connect a headset's A2DP profile
+  directly; without it blueRat falls back to plain `bluetoothctl connect`
 - a Bluetooth audio backend — this is the one people miss, because without
   it devices pair and connect normally and simply never produce a sink:
   - **Debian/Ubuntu** — `libspa-0.2-bluetooth`
@@ -81,6 +83,15 @@ the rotating addresses fold in — two identical headsets in the same room keep
 a row each and stay separately pairable. If you already paired the wrong one,
 remove it with `x`, put the device back in pairing mode, and pair again from
 the scan picker.
+
+**It connected over the wrong radio, or something else holds the link.**
+BlueZ calls a device "connected" as soon as any link exists. For dual-mode
+earbuds that also advertise LE Audio, a plain `bluetoothctl connect` often
+opens the LE link, which carries no A2DP; a companion app holding a serial
+connection looks the same. blueRat therefore connects the A2DP profile by
+name, and pressing `Enter` on a device that is connected without audio
+connects its audio instead of disconnecting it. If that fails, `Enter` once
+more disconnects.
 
 **The device is LE Audio only.** Some devices offer no classic A2DP at all.
 LE Audio needs three things: a kernel that permits ISO sockets,

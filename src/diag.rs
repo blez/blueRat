@@ -442,8 +442,7 @@ fn device_checks(mac: &str) -> Vec<Check> {
         None if info.audio.routable() => checks.push(Check::fail(
             "audio card",
             "missing",
-            "Connected, but the audio backend built no card for it. That is the \
-             bluez-backend or LE-Audio problem above, not the device.",
+            card_missing_hint(info.audio, bt::audio_link(mac).map(|l| l.transport)),
         )),
         None => checks.push(Check::ok("audio card", "n/a (not an audio device)")),
     }
@@ -464,6 +463,22 @@ fn device_checks(mac: &str) -> Vec<Check> {
     }
 
     checks
+}
+
+/// Why a connected audio device has no card. `transport` is BlueZ's side of
+/// the story (None when its object tree could not be read): a classic device
+/// with no media transport is connected without its audio profile, which is a
+/// different problem from a backend that failed to build a card.
+fn card_missing_hint(audio: AudioKind, transport: Option<bool>) -> &'static str {
+    if audio == AudioKind::Classic && transport == Some(false) {
+        "Connected, but not its audio profile. If the bluez audio backend \
+         row above is not green, fix that first: without it no audio profile \
+         can start. Otherwise BlueZ picked the LE radio or another app holds \
+         the link — press Enter on the device in blueRat to connect A2DP."
+    } else {
+        "Connected, but the audio backend built no card for it. That is the \
+         bluez-backend or LE-Audio problem above, not the device."
+    }
 }
 
 /// The "audio profile" row for a device that offers LE Audio and no A2DP.
@@ -668,6 +683,27 @@ mod tests {
         assert_eq!(out.trim(), "hello");
         // A non-zero exit is "no answer", not an empty answer.
         assert_eq!(probe("false", &[]), None);
+    }
+
+    #[test]
+    fn a_missing_card_is_blamed_on_the_right_layer() {
+        // No transport on a classic device: the audio profile never
+        // connected, so reinstalling the backend would be the wrong errand.
+        let hint = card_missing_hint(AudioKind::Classic, Some(false));
+        assert!(hint.contains("press Enter"));
+        // …but a missing backend looks identical from here, so it must not
+        // be ruled out.
+        assert!(hint.contains("audio backend"));
+        // A transport exists and still no card: that is the backend.
+        for (kind, transport) in [
+            (AudioKind::Classic, Some(true)),
+            (AudioKind::Classic, None),
+            (AudioKind::LeAudioOnly, Some(false)),
+        ] {
+            let hint = card_missing_hint(kind, transport);
+            assert!(hint.contains("built no card"));
+            assert!(!hint.contains("press Enter"));
+        }
     }
 
     #[test]
