@@ -165,6 +165,17 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, audio_available: bool) {
     });
 }
 
+/// How an address that paired turned out, in `Cmd::PairConnect`.
+enum Landed {
+    /// Connected and playing.
+    Routed,
+    /// Connected; not an audio device, so there is nothing to route.
+    NotAudio,
+    /// Connected, an audio device, and no sink came of it.
+    NoAudio,
+    ConnectFailed(String),
+}
+
 /// Returns false when the UI side hung up.
 fn run(
     cmd: Cmd,
@@ -180,9 +191,11 @@ fn run(
     };
     // Routing failure used to be silent, which is exactly the confusing case:
     // the device connects, nothing is said, and sound keeps coming out of the
-    // speakers. Always report the outcome, and explain a failure. Returns
-    // whether audio ended up on the device.
-    let route = |mac: &str, kind: AudioKind| -> bool {
+    // speakers. Always report the outcome, and explain a failure — unless the
+    // caller passes `explain: false` because it has something else to try and
+    // will explain itself if that fails too. Returns whether audio ended up
+    // on the device.
+    let route = |mac: &str, kind: AudioKind, explain: bool| -> bool {
         if !audio_available {
             let _ = tx.send(Msg::Status(
                 "Connected, but audio cannot be routed ('pactl' not found)".into(),
@@ -194,10 +207,12 @@ fn run(
         // refuses ISO sockets. Say so now rather than after an 8s poll that
         // can only fail.
         if kind == AudioKind::LeAudioOnly && diag::le_audio_ruled_out() {
-            let _ = tx.send(Msg::Status(
-                diag::routing_failure_hint(mac, kind),
-                Tone::Warn,
-            ));
+            if explain {
+                let _ = tx.send(Msg::Status(
+                    diag::routing_failure_hint(mac, kind),
+                    Tone::Warn,
+                ));
+            }
             return false;
         }
         if audio::route_audio(mac, |s| {
@@ -206,10 +221,12 @@ fn run(
             let _ = tx.send(Msg::Status("Audio routed".into(), Tone::Ok));
             true
         } else {
-            let _ = tx.send(Msg::Status(
-                diag::routing_failure_hint(mac, kind),
-                Tone::Warn,
-            ));
+            if explain {
+                let _ = tx.send(Msg::Status(
+                    diag::routing_failure_hint(mac, kind),
+                    Tone::Warn,
+                ));
+            }
             false
         }
     };
@@ -272,7 +289,7 @@ fn run(
                         Ok(()) => {
                             // Only audio devices grow a sink — don't make mice
                             // and keyboards wait through the 8s sink poll.
-                            if !info.audio.routable() || route(&mac, info.audio) {
+                            if !info.audio.routable() || route(&mac, info.audio, true) {
                                 status(format!("Connected {name}"), Tone::Ok);
                             } else {
                                 // The reason is the warning just above; don't
@@ -295,7 +312,7 @@ fn run(
                     ));
                     let up = match bt::connect_a2dp(link, &mac) {
                         Ok(()) => {
-                            let routed = route(&mac, info.audio);
+                            let routed = route(&mac, info.audio, true);
                             if routed {
                                 status(format!("Connected audio for {name}"), Tone::Ok);
                             }
@@ -350,6 +367,7 @@ fn run(
                     Some(s) => {
                         s.name = d.name.clone();
                         d.addr = s.addr;
+                        d.le_audio = s.le_audio;
                     }
                     None => {
                         // One info call per newly seen address, not per event.
@@ -409,8 +427,21 @@ fn run(
             let mut aborted = false;
             // The session gave no verdict at all (see `PairOutcome::Stalled`).
             let mut stalled = false;
-            let mut paired_mac = None;
+            // How the most recent address that *did* pair turned out.
+            let mut landed: Option<Landed> = None;
+            // An address that paired without audio and whose missing sink
+            // has not been explained yet, because its other bud was still
+            // to be tried. Owed to the user unless audio comes up after all.
+            let mut unexplained: Option<(String, AudioKind)> = None;
             for (i, mac) in ranked.iter().enumerate() {
+                // One address has paired without audio: from here on only
+                // the other bud of the same set is worth trying. The row's
+                // rotating addresses are that same bud again.
+                if let Some((first, _)) = &unexplained
+                    && !bt::same_unit(first, mac)
+                {
+                    continue;
+                }
                 if multi {
                     progress(format!(
                         "Pairing {name} — address {}/{}…",
@@ -462,85 +493,138 @@ fn run(
                     }
                     Err(_) => bt::pair(mac),
                 };
-                if ok {
-                    paired_mac = Some(mac.clone());
+                if !ok {
+                    // Not this address's doing; the others would stall
+                    // alike, each for the full limit.
+                    if stalled || aborted {
+                        break;
+                    }
+                    // A device that advertises several addresses usually
+                    // only accepts pairing on one of them; a rejection is
+                    // expected, so keep going instead of reporting failure.
+                    if multi && i + 1 < ranked.len() {
+                        progress(format!(
+                            "{name}: address {} refused, trying the next…",
+                            i + 1
+                        ));
+                    }
+                    continue;
+                }
+
+                // Paired. Connect it and see what it turned out to be.
+                bt::trust(mac);
+                progress(format!("Connecting {name}…"));
+                // Read the audio kind before connecting, not after: it
+                // decides *how* to connect (see `bt::connect_a2dp`).
+                let mut kind = bt::info(mac).map(|i| i.audio).unwrap_or_default();
+                let link = if kind == AudioKind::Classic {
+                    bt::audio_link(mac)
+                } else {
+                    None
+                };
+                if let Err(e) = bt::connect_for(mac, kind, link.as_ref()) {
+                    landed = Some(Landed::ConnectFailed(e));
                     break;
                 }
-                // Not this address's doing; the others would stall alike,
-                // each for the full limit.
-                if stalled {
+                // A just-paired device may not have had its services
+                // resolved yet, in which case it looked like a non-audio
+                // device and got a plain connect. Look again now that it is
+                // connected, and bring A2DP up if it turns out to have one.
+                if kind != AudioKind::Classic {
+                    kind = bt::info(mac).map(|i| i.audio).unwrap_or(kind);
+                    if kind == AudioKind::Classic
+                        && let Some(link) = bt::audio_link(mac)
+                        && !link.transport
+                    {
+                        let _ = bt::connect_a2dp(&link, mac);
+                    }
+                }
+                if !kind.routable() {
+                    landed = Some(Landed::NotAudio);
                     break;
                 }
-                if aborted {
+                // An LE-Audio-only address whose set has another bud still
+                // untried: that one probably carries the classic audio —
+                // which of the two pairs first is down to which was seen
+                // first. Don't settle for this one: go on to the other, and
+                // explain a missing sink only if that fails too. (Without
+                // pactl nothing can be routed at all, so there is nothing a
+                // second pairing could improve.)
+                let more_to_try = audio_available
+                    && kind == AudioKind::LeAudioOnly
+                    && ranked[i + 1..].iter().any(|m| bt::same_unit(mac, m));
+                if route(mac, kind, !more_to_try) {
+                    landed = Some(Landed::Routed);
+                    unexplained = None;
                     break;
                 }
-                // A device that advertises several addresses usually only
-                // accepts pairing on one of them; a rejection is expected, so
-                // keep going instead of reporting failure.
-                if multi && i + 1 < ranked.len() {
-                    let _ = tx.send(Msg::Progress(format!(
-                        "{name}: address {} refused, trying the next…",
-                        i + 1
-                    )));
+                landed = Some(Landed::NoAudio);
+                if !more_to_try {
+                    break;
                 }
+                unexplained = Some((mac.clone(), kind));
+                progress(format!(
+                    "{name}: no audio on this address — trying its other one…"
+                ));
             }
 
-            let Some(mac) = paired_mac else {
+            // Whatever happened next, the first bud's silence is still owed
+            // an explanation unless audio did come up.
+            if let Some((mac, kind)) = &unexplained {
+                status(diag::routing_failure_hint(mac, *kind), Tone::Warn);
+                // …and so is the reason the other bud did not help.
                 if aborted {
-                    status(format!("Pairing cancelled: {name}"), Tone::Info);
+                    status(
+                        format!("{name}: pairing its other address was cancelled"),
+                        Tone::Info,
+                    );
                 } else if stalled {
                     status(
-                        format!(
-                            "Pairing stalled: {name} — no answer from the device or bluetoothd"
-                        ),
-                        Tone::Err,
-                    );
-                } else {
-                    status(
-                        format!("Pairing failed: {name} — pick a device to retry, Esc to leave"),
-                        Tone::Err,
+                        format!("{name}: pairing its other address stalled"),
+                        Tone::Warn,
                     );
                 }
-                // Reopen the picker with the same scan results so the user
-                // doesn't have to sit through another 10s scan.
-                return tx.send(Msg::PickerReopen(others)).is_ok();
-            };
-            bt::trust(&mac);
-            progress(format!("Connecting {name}…"));
-            // Read the audio kind before connecting, not after: it decides
-            // *how* to connect (see `bt::connect_a2dp`).
-            let mut kind = bt::info(&mac).map(|i| i.audio).unwrap_or_default();
-            let link = if kind == AudioKind::Classic {
-                bt::audio_link(&mac)
-            } else {
-                None
-            };
-            match bt::connect_for(&mac, kind, link.as_ref()) {
-                Ok(()) => {
-                    // A just-paired device may not have had its services
-                    // resolved yet, in which case it looked like a non-audio
-                    // device and got a plain connect. Look again now that it
-                    // is connected, and bring A2DP up if it turns out to
-                    // have one.
-                    if kind != AudioKind::Classic {
-                        kind = bt::info(&mac).map(|i| i.audio).unwrap_or(kind);
-                        if kind == AudioKind::Classic
-                            && let Some(link) = bt::audio_link(&mac)
-                            && !link.transport
-                        {
-                            let _ = bt::connect_a2dp(&link, &mac);
-                        }
-                    }
-                    if !kind.routable() || route(&mac, kind) {
-                        status(format!("Paired & connected {name}"), Tone::Ok);
+            }
+            let without_audio = unexplained.is_some();
+
+            match landed {
+                None => {
+                    if aborted {
+                        status(format!("Pairing cancelled: {name}"), Tone::Info);
+                    } else if stalled {
+                        status(
+                            format!(
+                                "Pairing stalled: {name} — no answer from the device or bluetoothd"
+                            ),
+                            Tone::Err,
+                        );
                     } else {
                         status(
-                            format!("Paired & connected {name}, but without audio"),
-                            Tone::Warn,
+                            format!(
+                                "Pairing failed: {name} — pick a device to retry, Esc to leave"
+                            ),
+                            Tone::Err,
                         );
                     }
+                    // Reopen the picker with the same scan results so the
+                    // user doesn't have to sit through another 10s scan.
+                    return tx.send(Msg::PickerReopen(others)).is_ok();
                 }
-                Err(e) => {
+                Some(Landed::Routed) => {
+                    status(format!("Paired & connected {name}"), Tone::Ok);
+                }
+                // A non-audio device is done once connected — unless it is
+                // the second address of a set whose first gave no audio.
+                Some(Landed::NotAudio) if !without_audio => {
+                    status(format!("Paired & connected {name}"), Tone::Ok);
+                }
+                Some(Landed::NotAudio | Landed::NoAudio) => {
+                    status(
+                        format!("Paired & connected {name}, but without audio"),
+                        Tone::Warn,
+                    );
+                }
+                Some(Landed::ConnectFailed(e)) => {
                     status(
                         format!(
                             "Paired {name}, but connect failed ({e}) — press Enter on it to retry"

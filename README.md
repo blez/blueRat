@@ -82,11 +82,14 @@ same name, so pairing the one you happen to see first is a coin flip; the LE
 one connects happily and plays nothing.
 
 blueRat collapses these into a single picker row and prefers the classic
-address, so scanning and pairing from inside blueRat avoids the problem. Only
-the rotating addresses fold in — two identical headsets in the same room keep
-a row each and stay separately pairable. If you already paired the wrong one,
-remove it with `x`, put the device back in pairing mode, and pair again from
-the scan picker.
+address, so scanning and pairing from inside blueRat avoids the problem. The
+two buds of a set share a row as well: two fixed addresses that differ only in
+the last octet, at least one of them advertising LE Audio. If the first of
+them to pair turns out to play nothing, blueRat goes on to pair the other. Two
+identical headsets in the same room still keep a row each and stay separately
+pairable. If you
+already paired the wrong one, remove it with `x`, put the device back in
+pairing mode, and pair again from the scan picker.
 
 **It connected over the wrong radio, or something else holds the link.**
 BlueZ calls a device "connected" as soon as any link exists. For dual-mode

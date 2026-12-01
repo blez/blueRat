@@ -182,6 +182,7 @@ impl App {
                         Some(existing) => {
                             existing.name = d.name;
                             existing.addr = d.addr;
+                            existing.le_audio = d.le_audio;
                         }
                         None => items.push(d),
                     }
@@ -210,17 +211,19 @@ impl App {
                     return;
                 }
                 // The final list arrives in bluetoothd cache order, not
-                // stream order — re-anchor the cursor by name (the rows are
-                // grouped by it) so it stays on the device the user
-                // highlighted.
+                // stream order — re-anchor the cursor so it stays on the
+                // device the user highlighted. By address, not by name: two
+                // devices of one model are two rows with the same name, and
+                // landing on the first of them would aim Enter at the wrong
+                // one.
                 let anchor = bt::group_discovered(items)
                     .get(*selected)
-                    .map(|g| g.name.clone());
+                    .map(|g| g.macs.clone());
                 let selected = anchor
-                    .and_then(|name| {
+                    .and_then(|macs| {
                         bt::group_discovered(&new_items)
                             .iter()
-                            .position(|g| g.name == name)
+                            .position(|g| g.macs.iter().any(|m| macs.contains(m)))
                     })
                     .unwrap_or(0);
                 self.view = View::ScanResults {
@@ -645,6 +648,7 @@ mod tests {
             mac: mac.into(),
             name: name.into(),
             addr: bt::AddrKind::Public,
+            le_audio: false,
         }
     }
 
@@ -654,6 +658,7 @@ mod tests {
             mac: mac.into(),
             name: name.into(),
             addr: bt::AddrKind::Random,
+            le_audio: false,
         }
     }
 
@@ -682,6 +687,28 @@ mod tests {
                 assert_eq!(items[*selected].mac, "22:22:22:22:22:22");
             }
             _ => panic!("picker should stay open"),
+        }
+    }
+
+    #[test]
+    fn final_results_keep_the_cursor_on_the_same_device_among_namesakes() {
+        // Two headsets of one model: same name, unrelated addresses.
+        let mut app = app_with_devices();
+        app.begin("Scanning ~10s…");
+        app.pending = 1;
+        app.handle_msg(Msg::ScanStarted);
+        app.handle_msg(Msg::Found(disc("11:11:11:11:11:11", "Buds")));
+        app.handle_msg(Msg::Found(disc("22:22:22:22:22:22", "Buds")));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_msg(Msg::ScanResults(vec![
+            disc("11:11:11:11:11:11", "Buds"),
+            disc("22:22:22:22:22:22", "Buds"),
+        ]));
+        match app.handle_key(key(KeyCode::Enter)) {
+            Some(Cmd::PairConnect { candidates, .. }) => {
+                assert_eq!(candidates, vec!["22:22:22:22:22:22"]);
+            }
+            _ => panic!("Enter should pair the highlighted row"),
         }
     }
 

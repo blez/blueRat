@@ -26,6 +26,9 @@ pub struct Discovered {
     /// into a same-named group. Filled in by `fill_addr_kinds`; `Unknown`
     /// until then, and treated as stable (its own row) when it stays that way.
     pub addr: AddrKind,
+    /// Advertises an LE Audio stream service. Filled in alongside `addr`;
+    /// part of what marks two neighbouring addresses as buds of one set.
+    pub le_audio: bool,
 }
 
 /// One physical device as offered in the scan picker. Modern earbuds announce
@@ -79,6 +82,9 @@ pub struct Info {
     /// Which audio transport the device offers, if any.
     pub audio: AudioKind,
     pub addr: AddrKind,
+    /// Advertises LE Audio's stream service at all — weaker than
+    /// `audio == LeAudioOnly`, and all an unpaired device may show yet.
+    pub le_audio: bool,
     pub battery: Option<u8>,
 }
 
@@ -352,6 +358,7 @@ fn parse_info(out: &str) -> Info {
         trusted: out.contains("Trusted: yes"),
         audio: parse_audio_kind(out),
         addr: parse_addr_kind(out),
+        le_audio: out.contains(LE_AUDIO_SINK_UUIDS[0]),
         battery: parse_battery(out),
     }
 }
@@ -608,6 +615,7 @@ fn scan_attempt(
                         mac,
                         name,
                         addr: AddrKind::Unknown,
+                        le_audio: false,
                     });
                 }
             }
@@ -927,6 +935,7 @@ pub fn discovered_unpaired() -> Result<Vec<Discovered>, String> {
             mac,
             name,
             addr: AddrKind::Unknown,
+            le_audio: false,
         })
         .collect())
 }
@@ -937,13 +946,17 @@ pub fn discovered_unpaired() -> Result<Vec<Discovered>, String> {
 /// carries no audio.
 ///
 /// Sharing a name is not enough to be the same device — two identical headsets
-/// in one room announce the same name — so only rotating LE (random) addresses
-/// fold in. A group holds at most one stable address; a second one starts its
-/// own row, and stays pairable in its own right.
+/// in one room announce the same name. So a row folds in:
+/// - rotating LE (random) addresses, which are never a device of their own;
+/// - a second fixed address only when it looks like the other bud of the same
+///   set (see `same_set`).
+///
+/// Any other stable address starts its own row and stays pairable in its own
+/// right.
 pub fn group_discovered(items: &[Discovered]) -> Vec<DiscoveredGroup> {
     let mut groups: Vec<DiscoveredGroup> = Vec::new();
-    // Parallel to `groups`: does this row already own a stable address?
-    let mut has_stable: Vec<bool> = Vec::new();
+    // Parallel to `groups`: the first stable address each row owns, if any.
+    let mut anchor: Vec<Option<&Discovered>> = Vec::new();
     for d in items {
         // An address already listed is the same address, whatever else it
         // would qualify for — check that before anything can split it off.
@@ -955,23 +968,56 @@ pub fn group_discovered(items: &[Discovered]) -> Vec<DiscoveredGroup> {
         let slot = groups
             .iter()
             .enumerate()
-            .find(|(i, g)| g.name.trim().eq_ignore_ascii_case(key) && !(stable && has_stable[*i]))
+            .find(|(i, g)| {
+                g.name.trim().eq_ignore_ascii_case(key)
+                    && match (anchor[*i], stable) {
+                        (Some(first), true) => same_set(first, d),
+                        _ => true,
+                    }
+            })
             .map(|(i, _)| i);
         match slot {
             Some(i) => {
                 groups[i].macs.push(d.mac.clone());
-                has_stable[i] |= stable;
+                if stable && anchor[i].is_none() {
+                    anchor[i] = Some(d);
+                }
             }
             None => {
                 groups.push(DiscoveredGroup {
                     name: d.name.clone(),
                     macs: vec![d.mac.clone()],
                 });
-                has_stable.push(stable);
+                anchor.push(stable.then_some(d));
             }
         }
     }
     groups
+}
+
+/// Are these two addresses the buds of one set? Judged conservatively, since
+/// a wrong yes hides a device the user may want to pick:
+/// - both are known to be fixed (public) addresses — nothing is assumed about
+///   an address whose kind could not be read;
+/// - they are neighbours (`same_unit`);
+/// - at least one advertises LE Audio. That is what such a set is: one bud
+///   carrying classic audio, the other LE Audio only. Two keyboards or
+///   speakers bought together can be numbered just as close, and are two
+///   devices.
+fn same_set(a: &Discovered, b: &Discovered) -> bool {
+    a.addr == AddrKind::Public
+        && b.addr == AddrKind::Public
+        && same_unit(&a.mac, &b.mac)
+        && (a.le_audio || b.le_audio)
+}
+
+/// Do two addresses differ only in the last octet? The buds of a set are
+/// numbered that close together.
+pub fn same_unit(a: &str, b: &str) -> bool {
+    match (a.rsplit_once(':'), b.rsplit_once(':')) {
+        (Some((a, _)), Some((b, _))) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
 }
 
 /// Look up each entry's address kind — one `bluetoothctl info` per address,
@@ -988,7 +1034,10 @@ pub fn fill_addr_kinds(items: &mut [Discovered]) {
             continue;
         }
         match info(&d.mac) {
-            Ok(i) => d.addr = i.addr,
+            Ok(i) => {
+                d.addr = i.addr;
+                d.le_audio = i.le_audio;
+            }
             // The daemon stopped answering; asking about the rest would
             // only wait out the limit once per address.
             Err(e) if is_timeout(&e) => break,
@@ -1605,6 +1654,7 @@ mod tests {
                 trusted: true,
                 audio: AudioKind::Classic,
                 addr: AddrKind::Public,
+                le_audio: false,
                 battery: Some(80),
             }
         );
@@ -1664,6 +1714,15 @@ mod tests {
             mac: mac.into(),
             name: name.into(),
             addr,
+            le_audio: false,
+        }
+    }
+
+    /// An address that advertises LE Audio, as both buds of a set do.
+    fn disc_la(mac: &str, name: &str, addr: AddrKind) -> Discovered {
+        Discovered {
+            le_audio: true,
+            ..disc(mac, name, addr)
         }
     }
 
@@ -1698,6 +1757,53 @@ mod tests {
         // The rotating LE address folds into the first unit, not the second.
         assert_eq!(groups[0].macs.len(), 2);
         assert_eq!(groups[1].macs, vec!["AA:BB:CC:DD:EE:FF"]);
+    }
+
+    /// The case that left a user with earbuds "connected, but without audio":
+    /// the two buds of one set are two public addresses under one name, a
+    /// last octet apart. Shown as two identical rows, picking the right one
+    /// was a coin flip.
+    #[test]
+    fn the_two_buds_of_a_set_are_one_row() {
+        let items = vec![
+            disc_la("A0:B0:BD:F3:BA:7E", "Buds3 Pro", AddrKind::Public),
+            disc_la("A0:B0:BD:F3:BA:41", "Buds3 Pro", AddrKind::Public),
+            // Someone else's, same model: stays its own row.
+            disc_la("A0:B0:BD:11:22:33", "Buds3 Pro", AddrKind::Public),
+        ];
+        let groups = group_discovered(&items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0].macs,
+            vec!["A0:B0:BD:F3:BA:7E", "A0:B0:BD:F3:BA:41"]
+        );
+        assert_eq!(groups[1].macs, vec!["A0:B0:BD:11:22:33"]);
+        assert!(same_unit("a0:b0:bd:f3:ba:41", "A0:B0:BD:F3:BA:7E"));
+        assert!(!same_unit("A0:B0:BD:F3:BA:41", "A0:B0:BD:F3:BB:41"));
+        // One of the two saying so is enough: the classic bud may not
+        // advertise LE Audio at all.
+        let items = vec![
+            disc("A0:B0:BD:F3:BA:41", "Buds3 Pro", AddrKind::Public),
+            disc_la("A0:B0:BD:F3:BA:7E", "Buds3 Pro", AddrKind::Public),
+        ];
+        assert_eq!(group_discovered(&items).len(), 1);
+    }
+
+    /// Neighbouring addresses alone prove nothing: two keyboards or speakers
+    /// from one box are numbered the same way, and are two devices.
+    #[test]
+    fn neighbouring_addresses_without_le_audio_stay_separate() {
+        let items = vec![
+            disc("AA:BB:CC:DD:EE:10", "K380 Keyboard", AddrKind::Public),
+            disc("AA:BB:CC:DD:EE:11", "K380 Keyboard", AddrKind::Public),
+        ];
+        assert_eq!(group_discovered(&items).len(), 2);
+        // Nor is anything assumed about an address whose kind is unknown.
+        let items = vec![
+            disc_la("AA:BB:CC:DD:EE:10", "Buds", AddrKind::Unknown),
+            disc_la("AA:BB:CC:DD:EE:11", "Buds", AddrKind::Unknown),
+        ];
+        assert_eq!(group_discovered(&items).len(), 2);
     }
 
     #[test]
