@@ -36,6 +36,22 @@ const SEL_BG: Color = Color::Rgb(0x2e, 0x54, 0x80); // selection bar
 /// same palette turns muddy or unreadable.
 const INK: Color = Color::Rgb(0x00, 0x00, 0x00);
 
+/// Escape sequence (OSC 11) that makes `INK` the terminal's own default
+/// background while blueRat runs. Painting cells is not enough: a window is
+/// rarely a whole number of cells, and the leftover strip at its edges, like
+/// any inner padding, is drawn by the terminal in *its* colour. Terminals
+/// that don't know the sequence ignore it.
+pub fn canvas_on() -> String {
+    let Color::Rgb(r, g, b) = INK else {
+        return String::new();
+    };
+    format!("\x1b]11;rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\")
+}
+
+/// OSC 111: hand the default background back to the terminal's profile.
+/// Must be written on every way out, or the user's shell stays repainted.
+pub const CANVAS_OFF: &str = "\x1b]111\x1b\\";
+
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 // Responsive log layout. Invariant: at the breakpoint, the side panel takes
@@ -854,6 +870,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn canvas_sequence_names_the_ink_colour() {
+        assert_eq!(canvas_on(), "\x1b]11;rgb:00/00/00\x1b\\");
+        assert!(CANVAS_OFF.starts_with("\x1b]111"));
     }
 
     #[test]

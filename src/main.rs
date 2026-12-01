@@ -7,7 +7,7 @@ mod diag;
 mod ui;
 mod worker;
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio, exit};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -35,6 +35,20 @@ fn looks_like_mac(s: &str) -> bool {
         && parts
             .iter()
             .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Write a control sequence straight to the terminal.
+fn emit(seq: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+/// Leave the terminal as we found it: default background back to the
+/// profile's, then ratatui's own cleanup (raw mode, alternate screen).
+fn restore_terminal() {
+    emit(ui::CANVAS_OFF);
+    ratatui::restore();
 }
 
 const USAGE: &str = "\
@@ -130,6 +144,14 @@ fn main() {
     const AUTO_REFRESH: Duration = Duration::from_secs(8);
 
     let mut terminal = ratatui::init();
+    // ratatui::init installed a panic hook that restores the screen; the
+    // background we are about to change has to be handed back there too.
+    let ratatui_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        emit(ui::CANVAS_OFF);
+        ratatui_hook(info);
+    }));
+    emit(&ui::canvas_on());
     while !app.quit {
         if event::poll(Duration::from_millis(100)).unwrap_or(false)
             && let Ok(Event::Key(key)) = event::read()
@@ -156,7 +178,7 @@ fn main() {
         }
         if let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
             bt::kill_running_child();
-            ratatui::restore();
+            restore_terminal();
             eprintln!("draw error: {e}");
             exit(1);
         }
@@ -164,5 +186,5 @@ fn main() {
     // Don't orphan a blocking bluetoothctl call (e.g. a 10s scan that would
     // keep the adapter in discovery mode after we're gone).
     bt::kill_running_child();
-    ratatui::restore();
+    restore_terminal();
 }

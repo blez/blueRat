@@ -108,6 +108,7 @@ it actually exists. If none appears, pair the device's classic address instead.
 make release          # build target/release/bluerat
 make install          # install binary, icon and .desktop to ~/.local
 make PREFIX=/usr/local install   # system-wide instead
+make install LAUNCHER='gnome-terminal --hide-menubar --'   # launcher opens this terminal
 make test             # unit tests
 ```
 
