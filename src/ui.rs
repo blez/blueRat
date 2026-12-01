@@ -15,6 +15,8 @@ use ratatui::widgets::{
     ScrollbarState, Wrap,
 };
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 use crate::app::{App, View};
 use crate::worker::Tone;
 
@@ -384,31 +386,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // popup's height for nothing. The 90% cap keeps it a popup on narrow
         // terminals; fitting the content keeps it from becoming a mostly-empty
         // banner on wide ones.
+        // Measured in terminal cells, not chars: a CJK name is two cells per
+        // char, and sizing by chars clipped its line at the border.
         let longest = src
             .iter()
-            .map(|l| l.chars().count())
+            .map(|l| l.width())
             .max()
             .unwrap_or(0)
             .min(u16::MAX as usize - 4) as u16;
         // "┤ 󰋽 " + name + " ├"
-        let title_w = name.chars().count().min(u16::MAX as usize - 8) as u16 + 6;
+        let title_w = name.width().min(u16::MAX as usize - 8) as u16 + 6;
         // Borders plus the padding the block will eat on both sides.
         let chrome = 2 + 2 * DETAILS_PAD;
         let width = popup_width(longest.max(title_w) + chrome, frame.area().width);
         let inner_w = width.saturating_sub(chrome).max(1) as usize;
         // Wrap by hand so the row count is exact — Paragraph's Wrap would
         // silently clip whatever the (line-count-based) height missed.
-        let mut rows: Vec<String> = Vec::new();
-        for l in src {
-            let chars: Vec<char> = l.chars().collect();
-            if chars.is_empty() {
-                rows.push(String::new());
-            } else {
-                for chunk in chars.chunks(inner_w) {
-                    rows.push(chunk.iter().collect());
-                }
-            }
-        }
+        let rows: Vec<String> = src.iter().flat_map(|l| wrap_cells(l, inner_w)).collect();
         let height = (rows.len() as u16 + 2).min(frame.area().height.saturating_sub(2));
         let visible = height.saturating_sub(2);
         let max_scroll = (rows.len() as u16).saturating_sub(visible);
@@ -484,40 +478,57 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if let View::ConfirmRemove { name, mac } = &app.view {
-        // Width fits the longest line, "Remove (unpair) <name>?" (17 cells of
-        // fixed text), measured in chars, not bytes. On narrow terminals the
-        // paragraph wraps, so grow the height by the extra rows needed.
-        let name_w = name.chars().count() as u16;
-        let width = (name_w + 21)
+        // Width fits "Remove (unpair) <name>?" — 17 cells of fixed text plus
+        // the name, measured in cells so a CJK name counts double.
+        const FIXED: usize = 17;
+        let name_w = name.width();
+        let width = (name_w.min(u16::MAX as usize - 32) as u16 + 21)
             .max(34)
             .min(frame.area().width.saturating_sub(2));
-        let inner = width.saturating_sub(2).max(1);
-        let extra = (17 + name_w).saturating_sub(1) / inner;
-        let area = center(frame.area(), width, 5 + extra);
-        frame.render_widget(Clear, area);
-        let text = vec![
-            Line::from(vec![
+        let inner = width.saturating_sub(2).max(1) as usize;
+        // Laid out by hand rather than left to Paragraph's word wrap: the
+        // popup's height has to be known before it is drawn, and a wrap that
+        // needed one row more than estimated pushed the y/n row out of it.
+        let mut text: Vec<Line> = Vec::new();
+        if FIXED + name_w <= inner {
+            text.push(Line::from(vec![
                 Span::styled("Remove (unpair) ", fg(TEXT)),
                 Span::styled(name.clone(), bold(SNOW)),
                 Span::styled("?", fg(TEXT)),
-            ]),
-            Line::from(Span::styled(mac.clone(), fg(SLATE))),
-            Line::from(vec![
-                Span::styled("y", bold(RED)),
-                Span::styled(" yes    ", fg(TEXT)),
-                Span::styled("n", bold(ICE)),
-                Span::styled(" no", fg(TEXT)),
-            ]),
-        ];
+            ]));
+        } else {
+            text.push(Line::from(Span::styled("Remove (unpair)", fg(TEXT))));
+            let mut rows = wrap_cells(&format!("{name}?"), inner);
+            // The popup can't scroll, and what falls off a too-short one is
+            // its last rows — the MAC and the y/n answer. So the name gives
+            // way instead: borders, heading, MAC and answer take five rows.
+            let room = (frame.area().height as usize).saturating_sub(5).max(1);
+            if rows.len() > room {
+                rows.truncate(room);
+                if let Some(last) = rows.last_mut() {
+                    last.pop();
+                    last.push('…');
+                }
+            }
+            for row in rows {
+                text.push(Line::from(Span::styled(row, bold(SNOW))));
+            }
+        }
+        text.push(Line::from(Span::styled(mac.clone(), fg(SLATE))));
+        text.push(Line::from(vec![
+            Span::styled("y", bold(RED)),
+            Span::styled(" yes    ", fg(TEXT)),
+            Span::styled("n", bold(ICE)),
+            Span::styled(" no", fg(TEXT)),
+        ]));
+        let area = center(frame.area(), width, text.len() as u16 + 2);
+        frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(text)
-                .centered()
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::bordered()
-                        .border_style(fg(RED))
-                        .title(Span::styled("┤ 󰩹 Remove ├", bold(RED))),
-                ),
+            Paragraph::new(text).centered().block(
+                Block::bordered()
+                    .border_style(fg(RED))
+                    .title(Span::styled("┤ 󰩹 Remove ├", bold(RED))),
+            ),
             area,
         );
     }
@@ -603,6 +614,45 @@ fn paint_background(buf: &mut Buffer) {
             cell.fg = TEXT;
         }
     }
+}
+
+/// Break a line into rows of at most `width` terminal cells. Cells, not
+/// chars: wide characters (CJK, most emoji) take two, and a row cut by char
+/// count runs past the popup's border. An empty line stays one empty row.
+fn wrap_cells(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for c in line.chars() {
+        row.push(c);
+        // The row is measured as a string, the same way the popup was sized
+        // and the way it will be drawn. Summing per-char widths disagrees
+        // for emoji such as "❤️": a narrow char plus a variation selector
+        // that makes the pair two cells wide.
+        if row.width() <= width {
+            continue;
+        }
+        // Too wide: carry `c` over to a new row — together with the char it
+        // modifies, if it is a zero-width mark (variation selector, joiner,
+        // combining accent), so the pair is not split across rows.
+        let mut carried = String::new();
+        while let Some(last) = row.pop() {
+            carried.insert(0, last);
+            if last.width().unwrap_or(0) > 0 {
+                break;
+            }
+        }
+        // Nothing left behind means the glyph alone is wider than a row;
+        // it gets one anyway rather than being dropped or looping.
+        if !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+        }
+        row = carried;
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 fn tone_style(tone: Tone) -> Style {
@@ -870,6 +920,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Everything drawn, row by row, as text.
+    fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn wraps_by_cells_not_chars() {
+        // Ten CJK glyphs are twenty cells: two rows of five at width 10.
+        let rows = wrap_cells("東京東京東京東京東京", 10);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.width() <= 10));
+        assert_eq!(rows.concat(), "東京東京東京東京東京");
+        // ASCII is unchanged, and an empty line is still a row.
+        assert_eq!(wrap_cells("abcdef", 4), vec!["abcd", "ef"]);
+        assert_eq!(wrap_cells("", 4), vec![""]);
+        // A glyph wider than the row still gets one, instead of looping.
+        assert_eq!(wrap_cells("東", 1), vec!["東"]);
+        assert_eq!(wrap_cells("東京", 1), vec!["東", "京"]);
+        // "❤️" is a narrow heart plus a variation selector, drawn two cells
+        // wide. Rows must fit as drawn, and the pair must stay together.
+        let hearts = "❤\u{fe0f}".repeat(6);
+        let rows = wrap_cells(&hearts, 5);
+        assert!(rows.iter().all(|r| r.width() <= 5), "{rows:?}");
+        assert!(rows.iter().all(|r| !r.starts_with('\u{fe0f}')), "{rows:?}");
+        assert_eq!(rows.concat(), hearts);
+    }
+
+    #[test]
+    fn remove_popup_keeps_its_answer_row_on_a_short_terminal() {
+        // 200 characters of name on ten rows: the name is cut, not the
+        // rows the user has to read to answer.
+        let mut app = app_with_device();
+        app.view = View::ConfirmRemove {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            name: "N".repeat(200),
+        };
+        let rows = screen(&mut app, 40, 10);
+        assert!(rows.iter().any(|r| r.contains("yes") && r.contains("no")));
+        assert!(rows.iter().any(|r| r.contains("AA:BB:CC:DD:EE:FF")));
+        assert!(rows.iter().any(|r| r.contains('…')));
+    }
+
+    #[test]
+    fn remove_popup_keeps_its_answer_row_for_wide_and_long_names() {
+        // The y/n row is the one that used to be clipped: the height was
+        // estimated in chars while the text wrapped in cells and by words.
+        for (name, w) in [
+            ("東京東京東京東京東京", 60),
+            ("東京東京東京東京東京東京東京東京東京東京", 40),
+            ("A Very Long Device Name With Many Separate Words In It", 40),
+            ("WH-1000XM4", 60),
+        ] {
+            let mut app = app_with_device();
+            app.view = View::ConfirmRemove {
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                name: name.into(),
+            };
+            let rows = screen(&mut app, w, 20);
+            assert!(
+                rows.iter().any(|r| r.contains("yes") && r.contains("no")),
+                "answer row missing for {name:?} at width {w}"
+            );
+            assert!(rows.iter().any(|r| r.contains("AA:BB:CC:DD:EE:FF")));
+        }
+    }
+
+    #[test]
+    fn details_popup_wraps_wide_text_inside_its_border() {
+        let mut app = app_with_device();
+        app.view = View::Details {
+            name: "Buds".into(),
+            text: format!("Name: {}\nPaired: yes\n", "東京".repeat(40)),
+            scroll: 0,
+        };
+        let rows = screen(&mut app, 60, 20);
+        // Every glyph is on screen: none ran off past the border.
+        let shown: usize = rows.iter().map(|r| r.matches('東').count()).sum();
+        assert_eq!(shown, 40);
+        assert!(rows.iter().any(|r| r.contains("Paired: yes")));
     }
 
     #[test]

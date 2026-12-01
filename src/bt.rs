@@ -181,13 +181,20 @@ fn query(bin: &str, args: &[&str]) -> (bool, String, String) {
 }
 
 /// Ask bluetoothctl something; returns (exit success, stdout, stderr).
+///
+/// The output is cleaned of colour codes here, once, rather than in each
+/// parser: bluetoothctl colours some lines even through a pipe (a connected
+/// device comes back wrapped in a grey SGR pair), and any parser that forgot
+/// would silently stop matching on exactly those.
 fn btctl(args: &[&str]) -> (bool, String, String) {
-    query("bluetoothctl", args)
+    let (ok, out, err) = query("bluetoothctl", args);
+    (ok, clean_output(&out), clean_output(&err))
 }
 
 /// Have bluetoothctl do something that involves the radio.
 fn btctl_action(args: &[&str]) -> (bool, String, String) {
-    run("bluetoothctl", args, ACTION_TIMEOUT)
+    let (ok, out, err) = run("bluetoothctl", args, ACTION_TIMEOUT);
+    (ok, clean_output(&out), clean_output(&err))
 }
 
 /// Run a helper to completion, or kill it once `timeout` has passed.
@@ -653,23 +660,57 @@ fn strip_ansi(s: &str) -> String {
 /// leaves a trailing incomplete escape sequence back in `carry` so a code
 /// split across two reads still gets stripped once the rest arrives.
 fn strip_ansi_stream(carry: &mut String) -> String {
+    strip_escapes(carry, |c| !c.is_control())
+}
+
+/// A whole command's output with escape sequences and stray control
+/// characters removed but its shape kept: newlines separate the records the
+/// parsers split on, and tabs are the indentation the details popup shows.
+pub fn clean_output(s: &str) -> String {
+    let mut carry = s.to_string();
+    // Whatever is left in `carry` is an escape sequence cut off by the end
+    // of the output: nothing worth keeping.
+    strip_escapes(&mut carry, |c| c == '\n' || c == '\t' || !c.is_control())
+}
+
+/// Remove CSI escape sequences, keeping the other characters `keep` accepts.
+/// An incomplete trailing sequence is left in `carry`.
+fn strip_escapes(carry: &mut String, keep: impl Fn(char) -> bool) -> String {
     let s = std::mem::take(carry);
     let mut out = String::with_capacity(s.len());
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if c == '\x1b' {
             match chars.peek() {
-                // Skip CSI-style sequences up to the final letter.
+                // Skip a CSI sequence: parameter and intermediate bytes
+                // (0x20–0x3F), then one final byte (0x40–0x7E).
                 Some((_, '[')) => {
                     chars.next();
-                    let mut terminated = false;
-                    for (_, e) in chars.by_ref() {
-                        if e.is_ascii_alphabetic() {
-                            terminated = true;
-                            break;
+                    let mut ended = false;
+                    while let Some(&(_, e)) = chars.peek() {
+                        match e {
+                            '\x20'..='\x3f' => {
+                                chars.next();
+                            }
+                            '\x40'..='\x7e' => {
+                                chars.next();
+                                ended = true;
+                                break;
+                            }
+                            // Anything else — a newline, say — cannot be
+                            // part of the sequence: it was malformed. Stop
+                            // here and leave that character to be handled
+                            // normally. Skipping on to "the next letter"
+                            // would swallow the line break and the start of
+                            // the next record with it.
+                            _ => {
+                                ended = true;
+                                break;
+                            }
                         }
                     }
-                    if !terminated {
+                    // Ran out of input mid-sequence: the rest may follow.
+                    if !ended {
                         *carry = s[i..].to_string();
                         break;
                     }
@@ -682,7 +723,7 @@ fn strip_ansi_stream(carry: &mut String) -> String {
                 }
                 Some(_) => {} // lone ESC before ordinary text: drop it
             }
-        } else if !c.is_control() {
+        } else if keep(c) {
             out.push(c);
         }
     }
@@ -1469,6 +1510,48 @@ mod tests {
         assert!(has_device_lines(
             "\x1b[1;30mDevice A0:B0:BD:F3:BA:41 Buds\x1b[0m"
         ));
+    }
+
+    /// The same colouring on `info` output used to leave the address kind
+    /// "unknown" (the header no longer started with "Device ") and put raw
+    /// escape codes into the details popup.
+    #[test]
+    fn coloured_info_output_parses_like_plain() {
+        let raw = "\x1b[1;30mDevice AA:BB:CC:DD:EE:FF (random)\x1b[0m\n\
+                   \tName: Buds\n\
+                   \t\x1b[0;92mConnected: yes\x1b[0m\n\
+                   \tUUID: Audio Sink                (0000110b-0000-1000-8000-00805f9b34fb)\n";
+        let clean = clean_output(raw);
+        assert!(!clean.contains('\x1b'));
+        // Shape survives: one record per line, tab-indented.
+        assert_eq!(clean.lines().count(), 4);
+        assert!(clean.contains("\n\tName: Buds\n"));
+        let info = parse_info(&clean);
+        assert_eq!(info.addr, AddrKind::Random);
+        assert!(info.connected);
+        assert_eq!(info.audio, AudioKind::Classic);
+        // An escape cut off by the end of the output is dropped, not kept.
+        assert_eq!(clean_output("ok\x1b[0"), "ok");
+    }
+
+    /// Device names are arbitrary bytes. One ending in a bare "ESC [" must
+    /// not take the line break — and the next device — down with it.
+    #[test]
+    fn a_malformed_escape_does_not_eat_the_next_record() {
+        let out = "Device AA:BB:CC:DD:EE:01 Foo\x1b[\nDevice AA:BB:CC:DD:EE:02 Buds\n";
+        let devices: Vec<_> = clean_output(out)
+            .lines()
+            .filter_map(parse_device_line)
+            .collect();
+        assert_eq!(
+            devices,
+            vec![
+                ("AA:BB:CC:DD:EE:01".to_string(), "Foo".to_string()),
+                ("AA:BB:CC:DD:EE:02".to_string(), "Buds".to_string()),
+            ]
+        );
+        // Well-formed sequences with parameters still go entirely.
+        assert_eq!(clean_output("a\x1b[38;5;240mb\x1b[0mc"), "abc");
     }
 
     #[test]

@@ -50,6 +50,8 @@ important chips drop out, and `?` opens the full list.
 ## Requirements
 
 - `bluetoothctl` (bluez) — required
+- a [Nerd Font](https://www.nerdfonts.com/) in your terminal — the icons are
+  Nerd Font glyphs and show as empty boxes without one
 - `pactl` (pulseaudio-utils / pipewire-pulse) — optional, for audio routing
 - `stdbuf` (coreutils) — optional, lets devices appear in the scan picker
   as they are found instead of all at once when the scan ends
@@ -105,6 +107,8 @@ works: for an LE-Audio-only device, the check only goes green once a card for
 it actually exists. If none appears, pair the device's classic address instead.
 
 ## Build & install
+
+Needs Rust 1.88 or newer.
 
 ```sh
 make release          # build target/release/bluerat

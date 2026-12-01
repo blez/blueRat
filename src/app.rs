@@ -67,6 +67,10 @@ pub struct App {
     pub help: bool,
     /// First row of the help list on screen; the renderer clamps it.
     pub help_scroll: u16,
+    /// Request to end the running scan, for the main loop to pass on. Kept
+    /// as state rather than acted on here so key handling touches nothing
+    /// outside the app — which is also what keeps its tests self-contained.
+    pub cancel_scan: bool,
     pub tick: u64,
     pub quit: bool,
 }
@@ -86,6 +90,7 @@ impl App {
             last_done: Instant::now(),
             help: false,
             help_scroll: 0,
+            cancel_scan: false,
             tick: 0,
             quit: false,
         }
@@ -379,7 +384,7 @@ impl App {
                         // Leaving the picker ends the scan behind it; left
                         // running, it would keep every other key locked for
                         // the rest of its ten seconds.
-                        bt::cancel_scan();
+                        self.cancel_scan = true;
                         self.view = View::DeviceList;
                     }
                     _ => self.view = View::DeviceList,
@@ -401,7 +406,7 @@ impl App {
                         // scan has in fact already ended (the picker stays
                         // "busy" for a moment after): the request is dropped
                         // when the next scan begins.
-                        bt::cancel_scan();
+                        self.cancel_scan = true;
                         return Some(cmd);
                     }
                 }
@@ -685,6 +690,7 @@ mod tests {
         let mut app = scanning_app();
         app.handle_key(key(KeyCode::Esc));
         assert!(matches!(app.view, View::DeviceList));
+        assert!(app.cancel_scan, "leaving the picker must end its scan");
         // Not once, and not on a second delivery either.
         for _ in 0..2 {
             app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
@@ -699,6 +705,10 @@ mod tests {
         assert!(matches!(cmd, Some(Cmd::PairConnect { ref candidates, .. })
                 if candidates == &["11:11:11:11:11:11"]));
         assert!(matches!(app.view, View::DeviceList));
+        assert!(
+            app.cancel_scan,
+            "the queued pairing must not wait out the scan"
+        );
         // The scan's own final list is dropped; the pairing runs next.
         app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
         assert!(matches!(app.view, View::DeviceList));
@@ -749,6 +759,7 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(matches!(app.view, View::DeviceList));
         assert!(!app.quit);
+        assert!(!app.cancel_scan, "no scan is running behind an idle picker");
     }
 
     /// One pair of earbuds advertising three addresses must be one row, and

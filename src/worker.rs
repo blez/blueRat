@@ -193,7 +193,7 @@ fn run(
         // An LE-Audio-only device cannot grow a sink on a host whose kernel
         // refuses ISO sockets. Say so now rather than after an 8s poll that
         // can only fail.
-        if kind == AudioKind::LeAudioOnly && !diag::iso_socket_available() {
+        if kind == AudioKind::LeAudioOnly && diag::le_audio_ruled_out() {
             let _ = tx.send(Msg::Status(
                 diag::routing_failure_hint(mac, kind),
                 Tone::Warn,

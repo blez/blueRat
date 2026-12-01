@@ -165,6 +165,11 @@ fn main() {
             }
             let _ = cmd_tx.send(cmd);
         }
+        // Checked every pass, not only when a key produced a command: Esc
+        // in the picker asks for this and returns none.
+        if std::mem::take(&mut app.cancel_scan) {
+            bt::cancel_scan();
+        }
         while let Ok(msg) = msg_rx.try_recv() {
             app.handle_msg(msg);
         }

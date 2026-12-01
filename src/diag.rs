@@ -48,23 +48,74 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
 }
 
+/// What asking the kernel for an ISO socket found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsoProbe {
+    Supported,
+    /// The kernel knows Bluetooth but will not open an ISO socket.
+    Refused,
+    /// No Bluetooth socket family at all (module not loaded).
+    NoBluetooth,
+    /// Not allowed to ask — a sandbox or container. Says nothing about the
+    /// kernel, so it must not be reported as the kernel refusing.
+    Denied,
+    /// Some other OS error, kept so the report can show it.
+    Other(i32),
+}
+
+// errno values of the generic Linux ABI (x86, arm, riscv, …). On the few
+// architectures that number them differently these simply never match, and
+// the probe falls through to `Other`, which prints the OS's own text.
+const EINVAL: i32 = 22;
+const EPROTONOSUPPORT: i32 = 93;
+const ESOCKTNOSUPPORT: i32 = 94;
+const EAFNOSUPPORT: i32 = 97;
+
+fn classify_socket_error(err: &std::io::Error) -> IsoProbe {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return IsoProbe::Denied;
+    }
+    match err.raw_os_error() {
+        // EINVAL is what a kernel from before ISO sockets existed answers:
+        // the protocol number is simply out of its range.
+        Some(EPROTONOSUPPORT | ESOCKTNOSUPPORT | EINVAL) => IsoProbe::Refused,
+        Some(EAFNOSUPPORT) => IsoProbe::NoBluetooth,
+        other => IsoProbe::Other(other.unwrap_or(0)),
+    }
+}
+
 /// Can this kernel open an ISO socket? Enabling LE Audio in
 /// `/etc/bluetooth/main.conf` is not enough — the kernel must also accept the
 /// socket family, so probe rather than trust the config.
 ///
-/// True is necessary, not sufficient: bluetoothd must also run with its
-/// experimental LE Audio support and the session manager must speak BAP.
+/// `Supported` is necessary, not sufficient: bluetoothd must also run with
+/// its experimental LE Audio support and the session manager must speak BAP.
 /// Only a bluez card for the device proves the whole chain works.
-pub fn iso_socket_available() -> bool {
+pub fn iso_probe() -> IsoProbe {
     // Creating and immediately closing an unbound socket touches no hardware.
     unsafe {
         let fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET, BTPROTO_ISO);
         if fd < 0 {
-            return false;
+            // Read before anything else can overwrite errno.
+            return classify_socket_error(&std::io::Error::last_os_error());
         }
         close(fd);
-        true
+        IsoProbe::Supported
     }
+}
+
+impl IsoProbe {
+    /// Is LE Audio definitely impossible on this host? Only when the kernel
+    /// itself said no. A probe that could not be carried out (`Denied`,
+    /// `Other`) proves nothing, and must not be acted on as if it had.
+    pub fn rules_out_le_audio(self) -> bool {
+        matches!(self, IsoProbe::Refused | IsoProbe::NoBluetooth)
+    }
+}
+
+/// Has the kernel ruled LE Audio out? See `IsoProbe::rules_out_le_audio`.
+pub fn le_audio_ruled_out() -> bool {
+    iso_probe().rules_out_le_audio()
 }
 
 fn have(bin: &str) -> bool {
@@ -151,11 +202,12 @@ fn spa_bluez_plugin() -> Option<String> {
 /// Last few path components — the full plugin path is too wide for the popup
 /// and the leading /usr/lib/<arch>/ carries no diagnostic value.
 fn short_path(path: &str) -> String {
-    let parts: Vec<&str> = path.rsplit('/').take(3).collect();
-    format!(
-        ".../{}",
-        parts.into_iter().rev().collect::<Vec<_>>().join("/")
-    )
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    // Nothing to cut: say so by not pretending there was.
+    if parts.len() <= 3 {
+        return path.to_string();
+    }
+    format!(".../{}", parts[parts.len() - 3..].join("/"))
 }
 
 /// Does PulseAudio proper have its bluez module loaded?
@@ -267,11 +319,13 @@ struct HostProbe {
     bluez_card: bool,
     spa_plugin: Option<String>,
     pulse_module: bool,
-    iso: bool,
+    iso: IsoProbe,
 }
 
 fn probe_host() -> HostProbe {
-    let show = probe("bluetoothctl", &["show"]);
+    // Cleaned like every other bluetoothctl answer (see `bt::btctl`); this
+    // one is fetched here only for the sake of the bounded probe.
+    let show = probe("bluetoothctl", &["show"]).map(|out| bt::clean_output(&out));
     let pactl = have("pactl");
     // Skip the sound-server questions entirely when pactl is missing: every
     // one of them would just be a slower way of saying so.
@@ -290,7 +344,7 @@ fn probe_host() -> HostProbe {
         bluez_card,
         spa_plugin: spa_bluez_plugin(),
         pulse_module,
-        iso: iso_socket_available(),
+        iso: iso_probe(),
     }
 }
 
@@ -331,8 +385,11 @@ fn host_checks(p: &HostProbe) -> Vec<Check> {
             None => checks.push(Check::fail(
                 "sound server",
                 "not responding",
+                // The command gets a paragraph to itself: wrapped into the
+                // prose it can be split mid-command and stop being copyable.
                 "pactl is installed but no server answered. Is the user session \
-                 running? Check: systemctl --user status pipewire",
+                 running? Check:\n\
+                 systemctl --user status pipewire",
             )),
         }
 
@@ -367,22 +424,52 @@ fn host_checks(p: &HostProbe) -> Vec<Check> {
         }
     }
 
-    if p.iso {
-        // Kernel side only — see `iso_socket_available`. Whether a given
-        // device actually plays is judged per device, by its card.
-        checks.push(Check::ok("LE Audio (ISO)", "kernel accepts ISO sockets"));
-    } else {
-        checks.push(Check::warn(
-            "LE Audio (ISO)",
-            "kernel refuses ISO sockets",
-            "Only affects LE-Audio-only devices; classic A2DP is unaffected. \
-             Needs Experimental=true and KernelExperimental=true under [General] \
-             in /etc/bluetooth/main.conf, and a kernel built with ISO socket \
-             support.",
-        ));
-    }
+    checks.push(iso_check(p.iso));
 
     checks
+}
+
+/// The "LE Audio (ISO)" row. Kernel side only — see `iso_probe`. Whether a
+/// given device actually plays is judged per device, by its card.
+fn iso_check(probe: IsoProbe) -> Check {
+    const LABEL: &str = "LE Audio (ISO)";
+    const SCOPE: &str = "Only affects LE-Audio-only devices; classic A2DP is unaffected.";
+    match probe {
+        IsoProbe::Supported => Check::ok(LABEL, "kernel accepts ISO sockets"),
+        IsoProbe::Refused => Check::warn(
+            LABEL,
+            "kernel refuses ISO sockets",
+            format!(
+                "{SCOPE} Needs Experimental=true and KernelExperimental=true \
+                 under [General] in /etc/bluetooth/main.conf, and a kernel \
+                 built with ISO socket support."
+            ),
+        ),
+        IsoProbe::NoBluetooth => Check::warn(
+            LABEL,
+            "no Bluetooth sockets available",
+            "Either a sandbox hides the Bluetooth socket family from blueRat, \
+             or the kernel has no Bluetooth support loaded. For the latter:\n\
+             sudo modprobe bluetooth",
+        ),
+        IsoProbe::Denied => Check::warn(
+            LABEL,
+            "could not check (permission denied)",
+            format!(
+                "{SCOPE} Something — a sandbox or container — stopped blueRat \
+                 from opening a Bluetooth socket, so this says nothing about \
+                 the kernel. Run the doctor outside the sandbox to find out."
+            ),
+        ),
+        IsoProbe::Other(errno) => Check::warn(
+            LABEL,
+            "could not check",
+            format!(
+                "{SCOPE} Opening the socket failed with: {}",
+                std::io::Error::from_raw_os_error(errno)
+            ),
+        ),
+    }
 }
 
 fn device_checks(mac: &str) -> Vec<Check> {
@@ -416,9 +503,7 @@ fn device_checks(mac: &str) -> Vec<Check> {
 
     match info.audio {
         AudioKind::Classic => checks.push(Check::ok("audio profile", "A2DP (classic)")),
-        AudioKind::LeAudioOnly => {
-            checks.push(le_audio_check(iso_socket_available(), card.is_some()))
-        }
+        AudioKind::LeAudioOnly => checks.push(le_audio_check(iso_probe(), card.is_some())),
         AudioKind::None => checks.push(Check::warn(
             "audio profile",
             "none advertised",
@@ -484,8 +569,8 @@ fn card_missing_hint(audio: AudioKind, transport: Option<bool>) -> &'static str 
 /// The "audio profile" row for a device that offers LE Audio and no A2DP.
 /// An ISO-capable kernel is only the first of three requirements, so the row
 /// goes green on the evidence of a card, never on the kernel probe alone.
-fn le_audio_check(iso: bool, card_present: bool) -> Check {
-    if !iso {
+fn le_audio_check(iso: IsoProbe, card_present: bool) -> Check {
+    if iso.rules_out_le_audio() {
         Check::fail(
             "audio profile",
             "LE Audio only",
@@ -497,15 +582,22 @@ fn le_audio_check(iso: bool, card_present: bool) -> Check {
     } else if card_present {
         Check::ok("audio profile", "LE Audio (BAP)")
     } else {
+        let kernel = if iso == IsoProbe::Supported {
+            "The kernel side is fine;"
+        } else {
+            "The kernel side could not be checked from here;"
+        };
         Check::warn(
             "audio profile",
             "LE Audio only",
-            "No classic A2DP, so it plays only if the whole LE Audio chain \
-             works. The kernel side is fine; bluetoothd must also run with \
-             Experimental=true ([General] in /etc/bluetooth/main.conf) and the \
-             session manager must support BAP. If no audio card appears once \
-             it is connected, pair its classic address instead; many earbuds \
-             expose a separate BR/EDR address.",
+            format!(
+                "No classic A2DP, so it plays only if the whole LE Audio chain \
+                 works. {kernel} bluetoothd must also run with \
+                 Experimental=true ([General] in /etc/bluetooth/main.conf) and \
+                 the session manager must support BAP. If no audio card \
+                 appears once it is connected, pair its classic address \
+                 instead; many earbuds expose a separate BR/EDR address."
+            ),
         )
     }
 }
@@ -531,7 +623,7 @@ pub fn report(device: Option<(&str, &str)>) -> String {
 pub fn routing_failure_hint(mac: &str, audio: AudioKind) -> String {
     routing_hint(
         audio,
-        iso_socket_available(),
+        !le_audio_ruled_out(),
         audio::sink_for(mac).is_some(),
         audio::card_for(mac).is_some(),
     )
@@ -540,6 +632,7 @@ pub fn routing_failure_hint(mac: &str, audio: AudioKind) -> String {
 
 /// The judging half of `routing_failure_hint`, separated from the probing so
 /// every branch can be tested on any machine.
+/// `iso`: the kernel has not ruled LE Audio out (see `le_audio_ruled_out`).
 fn routing_hint(audio: AudioKind, iso: bool, sink: bool, card: bool) -> &'static str {
     if audio == AudioKind::LeAudioOnly && !iso {
         return "no audio sink: device is LE-Audio-only and this kernel has no \
@@ -574,7 +667,7 @@ mod tests {
     fn iso_probe_does_not_panic() {
         // Either answer is legitimate; the point is that the FFI call is safe
         // to make on any machine, including one with no adapter at all.
-        let _ = iso_socket_available();
+        let _ = iso_probe();
     }
 
     fn healthy_probe() -> HostProbe {
@@ -585,7 +678,7 @@ mod tests {
             bluez_card: true,
             spa_plugin: None,
             pulse_module: false,
-            iso: true,
+            iso: IsoProbe::Supported,
         }
     }
 
@@ -617,7 +710,7 @@ mod tests {
             pactl: false,
             server: None,
             bluez_card: false,
-            iso: false,
+            iso: IsoProbe::Refused,
             ..healthy_probe()
         };
         let text = render(host_checks(&probe));
@@ -743,17 +836,17 @@ mod tests {
         // nothing about bluetoothd or the session manager.
         // Asserted on the checks themselves: rendered hints are word-wrapped,
         // which can split a phrase across lines.
-        let unproven = le_audio_check(true, false);
+        let unproven = le_audio_check(IsoProbe::Supported, false);
         assert!(unproven.ok == Status::Warn);
         let hint = unproven.hint.as_deref().unwrap();
         assert!(hint.contains("Experimental=true"));
         assert!(hint.contains("classic address"));
 
-        let working = le_audio_check(true, true);
+        let working = le_audio_check(IsoProbe::Supported, true);
         assert!(working.ok == Status::Ok);
         assert_eq!(working.value, "LE Audio (BAP)");
 
-        let no_kernel = le_audio_check(false, false);
+        let no_kernel = le_audio_check(IsoProbe::Refused, false);
         assert!(no_kernel.ok == Status::Fail);
         assert!(
             no_kernel
@@ -762,6 +855,20 @@ mod tests {
                 .unwrap()
                 .contains("classic address")
         );
+
+        // A probe that could not run is not a verdict: no "cannot carry",
+        // and no claim that the kernel is fine either.
+        for unknown in [IsoProbe::Denied, IsoProbe::Other(24)] {
+            assert!(!unknown.rules_out_le_audio());
+            let check = le_audio_check(unknown, false);
+            assert!(check.ok == Status::Warn);
+            let hint = check.hint.as_deref().unwrap();
+            assert!(hint.contains("could not be checked"));
+            assert!(!hint.contains("kernel side is fine"));
+            assert!(le_audio_check(unknown, true).ok == Status::Ok);
+        }
+        assert!(IsoProbe::NoBluetooth.rules_out_le_audio());
+        assert!(!IsoProbe::Supported.rules_out_le_audio());
     }
 
     #[test]
@@ -796,6 +903,73 @@ mod tests {
             short_path("/usr/lib/x86_64-linux-gnu/spa-0.2/bluez5/libspa-bluez5.so"),
             ".../spa-0.2/bluez5/libspa-bluez5.so"
         );
+        // Three components or fewer: nothing was cut, so no "...".
+        assert_eq!(
+            short_path("/opt/bluez5/libspa-bluez5.so"),
+            "/opt/bluez5/libspa-bluez5.so"
+        );
+        // A doubled slash is not a component.
+        assert_eq!(
+            short_path("/a//b/c/bluez5/libspa-bluez5.so"),
+            ".../c/bluez5/libspa-bluez5.so"
+        );
+    }
+
+    #[test]
+    fn a_blocked_probe_is_not_blamed_on_the_kernel() {
+        use std::io::Error;
+        assert_eq!(
+            classify_socket_error(&Error::from_raw_os_error(EPROTONOSUPPORT)),
+            IsoProbe::Refused
+        );
+        assert_eq!(
+            classify_socket_error(&Error::from_raw_os_error(EAFNOSUPPORT)),
+            IsoProbe::NoBluetooth
+        );
+        // A kernel older than ISO sockets rejects the number itself.
+        assert_eq!(
+            classify_socket_error(&Error::from_raw_os_error(EINVAL)),
+            IsoProbe::Refused
+        );
+        // EPERM (1) and EACCES (13): a sandbox, not the kernel's verdict.
+        for errno in [1, 13] {
+            assert_eq!(
+                classify_socket_error(&Error::from_raw_os_error(errno)),
+                IsoProbe::Denied
+            );
+        }
+        assert_eq!(
+            classify_socket_error(&Error::from_raw_os_error(24)),
+            IsoProbe::Other(24)
+        );
+
+        let denied = iso_check(IsoProbe::Denied);
+        assert!(denied.ok == Status::Warn);
+        assert!(!denied.value.contains("kernel refuses"));
+        assert!(!denied.hint.as_deref().unwrap().contains("main.conf"));
+        let refused = iso_check(IsoProbe::Refused);
+        assert!(refused.hint.as_deref().unwrap().contains("main.conf"));
+        assert!(iso_check(IsoProbe::Supported).ok == Status::Ok);
+    }
+
+    #[test]
+    fn commands_in_hints_stay_on_one_line() {
+        let probe = HostProbe {
+            server: None,
+            iso: IsoProbe::NoBluetooth,
+            ..healthy_probe()
+        };
+        let text = render(host_checks(&probe));
+        for command in [
+            "systemctl --user status pipewire",
+            "sudo modprobe bluetooth",
+        ] {
+            assert!(
+                text.lines()
+                    .any(|l| l.trim_end().ends_with(&format!("→ {command}"))),
+                "{command:?} was split or merged into prose:\n{text}"
+            );
+        }
     }
 
     #[test]
