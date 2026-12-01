@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use crate::bt::{self, AudioKind, Device, Discovered, PairEvent, ToggleAction};
+use crate::bt::{self, AudioKind, Device, Discovered, PairEvent, PairOutcome, ToggleAction};
 use crate::{audio, diag};
 
 pub enum Cmd {
@@ -69,8 +69,12 @@ pub enum Msg {
     ScanStarted,
     /// One device discovered mid-scan.
     Found(Discovered),
-    /// Authoritative discovered list once the scan finished.
+    /// Authoritative discovered list once the scan finished. Only ever
+    /// refreshes a picker that is still open.
     ScanResults(Vec<Discovered>),
+    /// A pairing did not go through: open the picker again on these
+    /// devices, so the user can retry without sitting through another scan.
+    PickerReopen(Vec<Discovered>),
     /// A finished event for the log.
     Status(String, Tone),
     /// Live narration of the running operation ("Connecting X…",
@@ -103,11 +107,34 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, audio_available: bool) {
             if matches!(cmd, Cmd::PairReply(_)) {
                 continue;
             }
-            let ok = run(cmd, &rx, &tx, audio_available, &mut audio_gave_up);
+            let mut daemon_down = false;
+            let ok = run(
+                cmd,
+                &rx,
+                &tx,
+                audio_available,
+                &mut audio_gave_up,
+                &mut daemon_down,
+            );
+            // The op found the daemon unresponsive and has said so;
+            // relisting would only hold the UI busy for another timeout.
+            // Set only where the op stopped *because* of it — a timeout it
+            // worked around must not cost a successful op its relist. (An
+            // idle refresh never sets it, so it always relists, which is
+            // how a daemon that came back is noticed.)
+            if ok && daemon_down {
+                let _ = tx.send(Msg::OpDone);
+                continue;
+            }
             // Refresh the list after every op; retry once so a transient
             // bluetoothd hiccup doesn't leave a stale list behind a
             // just-successful operation.
-            let devices = bt::paired_devices().or_else(|_| {
+            let devices = bt::paired_devices().or_else(|e| {
+                // …but not after a timeout: the daemon isn't answering, and
+                // asking again only doubles the wait.
+                if bt::is_timeout(&e) {
+                    return Err(e);
+                }
                 thread::sleep(Duration::from_millis(300));
                 bt::paired_devices()
             });
@@ -145,6 +172,7 @@ fn run(
     tx: &Sender<Msg>,
     audio_available: bool,
     audio_gave_up: &mut Option<String>,
+    daemon_down: &mut bool,
 ) -> bool {
     let status = |s: String, t: Tone| tx.send(Msg::Status(s, t)).is_ok();
     let progress = |s: String| {
@@ -190,6 +218,7 @@ fn run(
         Cmd::PairReply(_) => {} // handled inside PairConnect; ignore here
         Cmd::Refresh => {
             if let Err(e) = bt::adapter_up() {
+                *daemon_down = bt::is_timeout(&e);
                 status(e, Tone::Err);
             }
         }
@@ -197,6 +226,7 @@ fn run(
         Cmd::AutoRefresh => {}
         Cmd::ToggleConnect { mac, name } => {
             if let Err(e) = bt::adapter_up() {
+                *daemon_down = bt::is_timeout(&e);
                 status(e, Tone::Err);
                 return true;
             }
@@ -205,6 +235,7 @@ fn run(
             let info = match bt::info(&mac) {
                 Ok(i) => i,
                 Err(e) => {
+                    *daemon_down = bt::is_timeout(&e);
                     status(format!("Cannot read state of {name}: {e}"), Tone::Err);
                     return true;
                 }
@@ -291,7 +322,11 @@ fn run(
             }
         }
         Cmd::Scan => {
+            // Before the picker opens: a cancel from it must count even if
+            // the scan itself hasn't started yet.
+            bt::scan_reset();
             if let Err(e) = bt::adapter_up() {
+                *daemon_down = bt::is_timeout(&e);
                 status(e, Tone::Err);
                 return true;
             }
@@ -310,7 +345,7 @@ fn run(
             for d in &seen {
                 let _ = tx.send(Msg::Found(d.clone()));
             }
-            bt::scan_live(10, |mut d| {
+            let completed = bt::scan_live(10, |mut d| {
                 match seen.iter_mut().find(|s| s.mac == d.mac) {
                     Some(s) => {
                         s.name = d.name.clone();
@@ -324,6 +359,19 @@ fn run(
                 }
                 let _ = tx.send(Msg::Found(d));
             });
+            match completed {
+                Ok(true) => {}
+                // Cancelled: the user left the picker, so nobody is waiting
+                // for a final list. Skip the relist (one lookup per address)
+                // and free the UI — or start the queued pairing — at once.
+                Ok(false) => return true,
+                // Never ran. Say so, and leave the picker on what it has
+                // rather than follow up with "Nothing new found".
+                Err(e) => {
+                    status(format!("Scan failed: {e}"), Tone::Err);
+                    return tx.send(Msg::ScanResults(seen)).is_ok();
+                }
+            }
             match bt::discovered_unpaired() {
                 Ok(mut found) => {
                     if found.is_empty() {
@@ -344,6 +392,7 @@ fn run(
             others,
         } => {
             if let Err(e) = bt::adapter_up() {
+                *daemon_down = bt::is_timeout(&e);
                 status(e, Tone::Err);
                 return true;
             }
@@ -358,6 +407,8 @@ fn run(
             // opposed to an address refusing us. Without the distinction, one
             // Esc would re-raise the same prompt for every remaining address.
             let mut aborted = false;
+            // The session gave no verdict at all (see `PairOutcome::Stalled`).
+            let mut stalled = false;
             let mut paired_mac = None;
             for (i, mac) in ranked.iter().enumerate() {
                 if multi {
@@ -403,11 +454,21 @@ fn run(
                         }
                     }
                 }) {
-                    Ok(ok) => ok,
+                    Ok(PairOutcome::Paired) => true,
+                    Ok(PairOutcome::Refused) => false,
+                    Ok(PairOutcome::Stalled) => {
+                        stalled = true;
+                        false
+                    }
                     Err(_) => bt::pair(mac),
                 };
                 if ok {
                     paired_mac = Some(mac.clone());
+                    break;
+                }
+                // Not this address's doing; the others would stall alike,
+                // each for the full limit.
+                if stalled {
                     break;
                 }
                 if aborted {
@@ -427,6 +488,13 @@ fn run(
             let Some(mac) = paired_mac else {
                 if aborted {
                     status(format!("Pairing cancelled: {name}"), Tone::Info);
+                } else if stalled {
+                    status(
+                        format!(
+                            "Pairing stalled: {name} — no answer from the device or bluetoothd"
+                        ),
+                        Tone::Err,
+                    );
                 } else {
                     status(
                         format!("Pairing failed: {name} — pick a device to retry, Esc to leave"),
@@ -435,7 +503,7 @@ fn run(
                 }
                 // Reopen the picker with the same scan results so the user
                 // doesn't have to sit through another 10s scan.
-                return tx.send(Msg::ScanResults(others)).is_ok();
+                return tx.send(Msg::PickerReopen(others)).is_ok();
             };
             bt::trust(&mac);
             progress(format!("Connecting {name}…"));
@@ -487,6 +555,7 @@ fn run(
             let info = match bt::info(&mac) {
                 Ok(i) => i,
                 Err(e) => {
+                    *daemon_down = bt::is_timeout(&e);
                     status(format!("Cannot read state of {mac}: {e}"), Tone::Err);
                     return true;
                 }
@@ -536,6 +605,7 @@ fn run(
                 let _ = tx.send(Msg::Details { name, text });
             }
             Err(e) => {
+                *daemon_down = bt::is_timeout(&e);
                 status(format!("Cannot read info of {name}: {e}"), Tone::Err);
             }
         },

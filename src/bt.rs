@@ -1,8 +1,11 @@
 //! Thin wrappers around `bluetoothctl`, mirroring blue-tui.sh.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -88,49 +91,174 @@ pub enum PairEvent {
     RequestPin,
 }
 
-/// PID of the bluetoothctl invocation currently blocking the worker, if any.
-static CHILD_PID: AtomicU32 = AtomicU32::new(0);
+/// PIDs of every helper process currently alive. Several can be at once (a
+/// scan with a device lookup running inside it), so a single "current child"
+/// slot is not enough — the lookup would overwrite the scan's entry and leave
+/// the scan unkillable.
+static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Run bluetoothctl with args; returns (exit success, stdout, stderr).
-fn btctl(args: &[&str]) -> (bool, String, String) {
-    run("bluetoothctl", args)
-}
+/// Keeps a child in `CHILDREN` for as long as it is alive. Create it right
+/// after spawning and let it drop only once the child has been reaped.
+struct Tracked(u32);
 
-/// Run a helper to completion as the worker's tracked child, so quitting
-/// kills it instead of orphaning a call that is still paging a device.
-/// Returns (exit success, stdout, stderr).
-fn run(bin: &str, args: &[&str]) -> (bool, String, String) {
-    let child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    match child {
-        Ok(child) => {
-            CHILD_PID.store(child.id(), Ordering::SeqCst);
-            let out = child.wait_with_output();
-            CHILD_PID.store(0, Ordering::SeqCst);
-            match out {
-                Ok(out) => (
-                    out.status.success(),
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                ),
-                Err(e) => (false, String::new(), e.to_string()),
-            }
+impl Tracked {
+    /// Start a helper and register it in one step, under the same lock the
+    /// exit path takes. Checking for shutdown, spawning and registering
+    /// separately would leave a gap in which a helper starts just after the
+    /// exit path has taken its list of what to kill — and outlives the app.
+    fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Self)> {
+        let mut pids = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("shutting down"));
         }
-        Err(e) => (false, String::new(), e.to_string()),
+        let child = cmd.spawn()?;
+        pids.push(child.id());
+        let tracked = Tracked(child.id());
+        Ok((child, tracked))
     }
 }
 
-/// Kill the bluetoothctl call currently blocking the worker, if any. Called
-/// on exit so e.g. a 10s scan doesn't keep the adapter in discovery mode
-/// after the app is gone.
-pub fn kill_running_child() {
-    let pid = CHILD_PID.load(Ordering::SeqCst);
-    if pid != 0 {
-        let _ = Command::new("kill").arg(pid.to_string()).status();
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let mut pids = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pids.iter().position(|p| *p == self.0) {
+            pids.swap_remove(i);
+        }
+    }
+}
+
+/// Kill every helper still running. Called on exit, where the worker gets no
+/// further turn to clean up after itself: without it a scan keeps the adapter
+/// in discovery mode, and a connect keeps paging, after the app is gone.
+pub fn kill_running_children() {
+    let pids: Vec<String> = {
+        let pids = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock, so no helper can start between this and the list
+        // being taken. The worker keeps running until the process is gone
+        // and would otherwise go on to its next step (the next address of a
+        // pairing, the relist after an op).
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        pids.iter().map(u32::to_string).collect()
+    };
+    if !pids.is_empty() {
+        let _ = Command::new("kill").args(&pids).status();
+    }
+}
+
+/// Set on the way out; no helper is started after it. See
+/// `kill_running_children` and `Tracked::spawn`.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+fn shutting_down() -> bool {
+    SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// How long a question to bluetoothd may take. A healthy daemon answers in
+/// milliseconds; one that is down or wedged never does, and bluetoothctl
+/// then waits for it indefinitely.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an action (connect, pair, …) may take. It has to outlast BlueZ's
+/// own limit for paging a device, which is about 25 s.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(45);
+/// Present in the error text of every timed-out call; see `is_timeout`.
+const TIMEOUT_MARK: &str = "did not answer within";
+
+/// Did this error come from a call that was cut off, rather than one that
+/// answered with a failure? Retrying or trying an alternative spelling is
+/// pointless then — each attempt would only wait out the full limit again.
+pub fn is_timeout(err: &str) -> bool {
+    err.contains(TIMEOUT_MARK)
+}
+
+/// Ask the daemon something through `bin`. A healthy daemon answers at once,
+/// so running out of time here means it is not there to answer.
+fn query(bin: &str, args: &[&str]) -> (bool, String, String) {
+    let (ok, out, mut err) = run(bin, args, QUERY_TIMEOUT);
+    if is_timeout(&err) {
+        err.push_str(" — is bluetoothd running? (systemctl status bluetooth)");
+    }
+    (ok, out, err)
+}
+
+/// Ask bluetoothctl something; returns (exit success, stdout, stderr).
+fn btctl(args: &[&str]) -> (bool, String, String) {
+    query("bluetoothctl", args)
+}
+
+/// Have bluetoothctl do something that involves the radio.
+fn btctl_action(args: &[&str]) -> (bool, String, String) {
+    run("bluetoothctl", args, ACTION_TIMEOUT)
+}
+
+/// Run a helper to completion, or kill it once `timeout` has passed.
+/// Returns (exit success, stdout, stderr); a timeout reads as a failure whose
+/// stderr satisfies `is_timeout`.
+fn run(bin: &str, args: &[&str], timeout: Duration) -> (bool, String, String) {
+    let (mut child, _tracked) = match Tracked::spawn(
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    ) {
+        Ok(started) => started,
+        Err(e) => return (false, String::new(), e.to_string()),
+    };
+    // Drain both pipes while waiting, not after: output larger than a pipe
+    // buffer (BlueZ's object tree easily is) would otherwise block the child
+    // until the timeout and turn a good answer into a failure.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    match wait_within(&mut child, timeout) {
+        Ok(Some(ok)) => (ok, collect(stdout), collect(stderr)),
+        // The readers are left to finish on their own rather than joined: if
+        // anything else still holds the pipe, joining would wait on it and
+        // undo the very limit that just fired.
+        Ok(None) => (
+            false,
+            String::new(),
+            format!("{bin} {TIMEOUT_MARK} {}s", timeout.as_secs_f32()),
+        ),
+        Err(e) => (false, String::new(), format!("{bin}: {e}")),
+    }
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn collect(reader: thread::JoinHandle<Vec<u8>>) -> String {
+    String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned()
+}
+
+/// Wait for a child to exit: Ok(Some(success)) when it did, Ok(None) when it
+/// had to be killed for outliving `timeout`, Err when it could not even be
+/// polled (also killed). In every case it has been reaped.
+fn wait_within(child: &mut Child, timeout: Duration) -> std::io::Result<Option<bool>> {
+    let deadline = Instant::now() + timeout;
+    // Most calls finish in a few milliseconds; back off only for slow ones.
+    let mut nap = Duration::from_millis(1);
+    loop {
+        let stop = match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status.success())),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(nap);
+                nap = (nap * 2).min(Duration::from_millis(20));
+                continue;
+            }
+            Ok(None) => Ok(None),
+            // Not a timeout, and must not be reported as one.
+            Err(e) => Err(e),
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return stop;
     }
 }
 
@@ -163,6 +291,10 @@ fn list_paired_output() -> Result<String, String> {
         }
         return Ok(out);
     }
+    // A daemon that did not answer won't answer the legacy spelling either.
+    if is_timeout(&err) {
+        return Err(err);
+    }
     let (ok2, out2, err2) = btctl(&["paired-devices"]);
     if ok2 {
         return Ok(out2);
@@ -182,7 +314,7 @@ pub fn adapter_up() -> Result<(), String> {
     if show.contains("Powered: yes") {
         return Ok(());
     }
-    let (ok2, out2, err2) = btctl(&["power", "on"]);
+    let (ok2, out2, err2) = btctl_action(&["power", "on"]);
     if !ok2 {
         return Err(format!(
             "Failed to power on adapter (rfkill blocked?): {}",
@@ -268,8 +400,16 @@ pub fn paired_devices() -> Result<Vec<Device>, String> {
         .collect();
 
     // Two whole-list queries beat one `info` subprocess per device.
-    let (okc, conn, _) = btctl(&["devices", "Connected"]);
-    let (okt, trust, _) = btctl(&["devices", "Trusted"]);
+    // A timeout here must end the listing: the fallback below would repeat
+    // it once per device.
+    let (okc, conn, errc) = btctl(&["devices", "Connected"]);
+    if is_timeout(&errc) {
+        return Err(errc);
+    }
+    let (okt, trust, errt) = btctl(&["devices", "Trusted"]);
+    if is_timeout(&errt) {
+        return Err(errt);
+    }
     let mut devices: Vec<Device> = if okc && okt {
         let connected: Vec<String> = conn
             .lines()
@@ -293,65 +433,193 @@ pub fn paired_devices() -> Result<Vec<Device>, String> {
             .collect()
     } else {
         // Older bluez without `devices <filter>`: one info call per device.
-        pairs
-            .into_iter()
-            .map(|(mac, name)| {
-                let i = info(&mac).unwrap_or_default();
-                Device {
-                    mac,
-                    name,
-                    connected: i.connected,
-                    trusted: i.trusted,
-                    battery: i.battery,
-                }
-            })
-            .collect()
+        let mut devices = Vec::with_capacity(pairs.len());
+        for (mac, name) in pairs {
+            let i = match info(&mac) {
+                Ok(i) => i,
+                // Unanswered: every remaining device would wait as long.
+                Err(e) if is_timeout(&e) => return Err(e),
+                Err(_) => Info::default(),
+            };
+            devices.push(Device {
+                mac,
+                name,
+                connected: i.connected,
+                trusted: i.trusted,
+                battery: i.battery,
+            });
+        }
+        devices
     };
 
     // Battery is only reported while connected; one extra info call per
     // connected device (usually 0-2) is cheap.
     for d in devices.iter_mut().filter(|d| d.connected) {
-        if d.battery.is_none()
-            && let Ok(i) = info(&d.mac)
-        {
-            d.battery = i.battery;
+        if d.battery.is_some() {
+            continue;
+        }
+        match info(&d.mac) {
+            Ok(i) => d.battery = i.battery,
+            Err(e) if is_timeout(&e) => break,
+            Err(_) => {}
         }
     }
     Ok(devices)
 }
 
-/// Live scan: spawns `bluetoothctl --timeout <secs> scan on` and reports
+/// Set by the UI to end a running scan early; see `cancel_scan`.
+static SCAN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// End the running scan as soon as possible. Safe to call when none is
+/// running: the request is forgotten when the next scan is set up.
+pub fn cancel_scan() {
+    SCAN_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Forget any earlier cancel request. Call once when a scan operation
+/// begins — before the picker opens, so a cancel issued from the picker while
+/// the scan is still being prepared is not lost.
+pub fn scan_reset() {
+    SCAN_CANCEL.store(false, Ordering::SeqCst);
+}
+
+fn scan_cancelled() -> bool {
+    SCAN_CANCEL.load(Ordering::SeqCst)
+}
+
+/// Live scan: runs `bluetoothctl --timeout <secs> scan on` and reports
 /// discovered unpaired named devices as their lines stream in. Blocks until
-/// the scan ends.
-pub fn scan_live(secs: u32, mut on_found: impl FnMut(Discovered)) {
+/// the scan ends. Ok(false) when it was cut short by `cancel_scan` (or the
+/// app is exiting); Err when the scan could not be started at all, which
+/// must not pass for a scan that found nothing.
+pub fn scan_live(secs: u32, mut on_found: impl FnMut(Discovered)) -> Result<bool, String> {
+    if scan_cancelled() || shutting_down() {
+        return Ok(false);
+    }
     let paired = paired_macs().unwrap_or_default();
 
-    let child = Command::new("bluetoothctl")
-        .args(["--timeout", &secs.to_string(), "scan", "on"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return };
-    CHILD_PID.store(child.id(), Ordering::SeqCst);
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines() {
-            // Device names are arbitrary bytes; one undecodable line must
-            // not end the whole scan.
-            let Ok(line) = line else { continue };
-            if let Some((mac, name)) = parse_scan_event(&line)
-                && discoverable(&paired, &mac, &name)
-            {
-                on_found(Discovered {
-                    mac,
-                    name,
-                    addr: AddrKind::Unknown,
-                });
-            }
+    // bluetoothctl block-buffers its output when it is not a terminal, so
+    // through a plain pipe every find arrives in one burst when the scan
+    // ends — the "live" picker would sit empty for the whole scan. `stdbuf`
+    // (coreutils) makes it flush per line; without it, fall back to the
+    // burst rather than fail.
+    let secs_arg = secs.to_string();
+    let plain = ["bluetoothctl", "--timeout", secs_arg.as_str(), "scan", "on"];
+    let line_buffered = [&["stdbuf", "-oL"], &plain[..]].concat();
+    let mut last_error = String::from("could not start bluetoothctl");
+    for (argv, is_wrapper) in [(&line_buffered[..], true), (&plain[..], false)] {
+        // A first attempt that was killed (cancel, exit) must not be
+        // mistaken for a broken wrapper and started over.
+        if scan_cancelled() || shutting_down() {
+            return Ok(false);
+        }
+        match scan_attempt(argv, secs, &paired, &scan_cancelled, &mut on_found) {
+            // Could not be started (for the wrapper: usually not installed).
+            Err(e) => last_error = format!("could not start {}: {e}", argv[0]),
+            // A stdbuf that exists but cannot work (no libstdbuf.so) exits
+            // at once with nothing read — that is not a scan that found
+            // nothing, so run the plain one instead.
+            Ok(end) if is_wrapper && end.died_at_once => {}
+            Ok(end) => return Ok(end.completed && !scan_cancelled()),
         }
     }
-    let _ = child.wait();
-    CHILD_PID.store(0, Ordering::SeqCst);
+    Err(last_error)
+}
+
+struct ScanEnd {
+    /// Ran until bluetoothctl ended it, rather than being cancelled.
+    completed: bool,
+    /// Exited with an error almost immediately, without a line of output.
+    died_at_once: bool,
+}
+
+/// One run of the scan command. Err when it could not be started.
+fn scan_attempt(
+    argv: &[&str],
+    secs: u32,
+    paired: &[String],
+    cancelled: &impl Fn() -> bool,
+    on_found: &mut impl FnMut(Discovered),
+) -> std::io::Result<ScanEnd> {
+    let (mut child, _tracked) = Tracked::spawn(
+        Command::new(argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
+    let started = Instant::now();
+
+    // Lines arrive over a channel so this loop can also watch the clock and
+    // the cancel flag; a blocking read could do neither.
+    let (tx, rx) = mpsc::channel::<String>();
+    match child.stdout.take() {
+        Some(stdout) => {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut raw = Vec::new();
+                loop {
+                    raw.clear();
+                    match reader.read_until(b'\n', &mut raw) {
+                        Ok(0) | Err(_) => break,
+                        // Device names are arbitrary bytes; an undecodable
+                        // one must not end the whole scan.
+                        Ok(_) => {
+                            if tx.send(String::from_utf8_lossy(&raw).into_owned()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        None => drop(tx),
+    }
+
+    // bluetoothctl ends the scan itself after `secs`; the margin only
+    // matters when it is stuck.
+    let deadline = started + Duration::from_secs(u64::from(secs) + 5);
+    let mut completed = true;
+    let mut lines = 0usize;
+    loop {
+        if cancelled() {
+            completed = false;
+            let _ = child.kill();
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                lines += 1;
+                if let Some((mac, name)) = parse_scan_event(&line)
+                    && discoverable(paired, &mac, &name)
+                {
+                    on_found(Discovered {
+                        mac,
+                        name,
+                        addr: AddrKind::Unknown,
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // An error *exit*, specifically: a child that was killed has no exit
+    // code, and being killed says nothing about whether it could work.
+    let error_exit = child
+        .wait()
+        .is_ok_and(|status| status.code().is_some_and(|code| code != 0));
+    Ok(ScanEnd {
+        completed,
+        died_at_once: completed
+            && error_exit
+            && lines == 0
+            && started.elapsed() < Duration::from_secs(2),
+    })
 }
 
 /// "[NEW] Device <mac> <name>" or "[CHG] Device <mac> Name: <name>" →
@@ -421,6 +689,23 @@ fn strip_ansi_stream(carry: &mut String) -> String {
     out
 }
 
+/// Longest a pairing session may go without reaching a verdict or a prompt
+/// before it is abandoned — whether or not bluetoothctl keeps printing other
+/// things meanwhile. BlueZ gives up on an unanswered pairing well within
+/// this, so it only ends sessions that are genuinely stuck.
+const PAIR_STALL: Duration = Duration::from_secs(90);
+
+/// How an interactive pairing session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairOutcome {
+    Paired,
+    /// The device, BlueZ or the user said no.
+    Refused,
+    /// No verdict within `PAIR_STALL`. Not a property of this address:
+    /// trying the device's other addresses would stall the same way.
+    Stalled,
+}
+
 /// Interactive pairing session that can answer BlueZ agent prompts (passkey
 /// confirmation, PIN entry) via the `respond` callback. Returns Ok(success);
 /// Err means the session could not be started (caller may fall back to the
@@ -428,17 +713,40 @@ fn strip_ansi_stream(carry: &mut String) -> String {
 pub fn pair_interactive(
     mac: &str,
     mut respond: impl FnMut(PairEvent) -> Option<String>,
-) -> Result<bool, String> {
-    let mut child = Command::new("bluetoothctl")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    CHILD_PID.store(child.id(), Ordering::SeqCst);
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+) -> Result<PairOutcome, String> {
+    let (mut child, _tracked) = Tracked::spawn(
+        Command::new("bluetoothctl")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|e| e.to_string())?;
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("no pipes to bluetoothctl".into());
+    };
     let _ = writeln!(stdin, "pair {mac}");
+
+    // Output arrives over a channel so the loop below can give up on a
+    // session that has gone silent; a blocking read would wait forever.
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    // Time allowed to reach the next verdict or prompt. It restarts whenever
+    // the user answers one, so reading a passkey is never rushed.
+    let mut deadline = Instant::now() + PAIR_STALL;
 
     // `clean` accumulates ANSI-stripped output; each chunk is stripped once
     // (a code split across reads waits in `carry`) instead of re-stripping
@@ -446,15 +754,21 @@ pub fn pair_interactive(
     // prompt can't match twice.
     let mut clean = String::new();
     let mut carry = String::new();
-    let mut buf = [0u8; 512];
     let mut success = false;
+    // End the session by force rather than with "quit".
     let mut cancelled = false;
+    let mut stalled = false;
     loop {
-        let n = match stdout.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let chunk = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => chunk,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // Neither a verdict nor a prompt for too long: it is stuck.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stalled = true;
+                break;
+            }
         };
-        carry.push_str(&String::from_utf8_lossy(&buf[..n]));
+        carry.push_str(&String::from_utf8_lossy(&chunk));
         clean.push_str(&strip_ansi_stream(&mut carry));
         if clean.contains("Pairing successful") || clean.contains("AlreadyExists") {
             success = true;
@@ -471,16 +785,19 @@ pub fn pair_interactive(
             let ans = respond(PairEvent::ConfirmPasskey(pk)).unwrap_or_else(|| "no".into());
             let _ = writeln!(stdin, "{ans}");
             clean.clear();
+            deadline = Instant::now() + PAIR_STALL;
         } else if clean.contains("(yes/no)") {
             let ans =
                 respond(PairEvent::ConfirmPasskey(String::new())).unwrap_or_else(|| "no".into());
             let _ = writeln!(stdin, "{ans}");
             clean.clear();
+            deadline = Instant::now() + PAIR_STALL;
         } else if clean.contains("Enter PIN code") || clean.contains("Enter passkey") {
             match respond(PairEvent::RequestPin) {
                 Some(ans) if !ans.is_empty() => {
                     let _ = writeln!(stdin, "{ans}");
                     clean.clear();
+                    deadline = Instant::now() + PAIR_STALL;
                 }
                 // Cancelled. bluetoothctl is sitting at an agent prompt that
                 // would swallow "quit" as the PIN, so end the session by
@@ -509,18 +826,23 @@ pub fn pair_interactive(
             clean.drain(..cut);
         }
     }
-    if cancelled {
+    if cancelled || stalled {
         let _ = child.kill();
     } else {
         let _ = writeln!(stdin, "quit");
     }
-    // Close both pipes before reaping, so a still-chatty bluetoothctl can't
-    // block forever on a full stdout pipe we no longer read.
+    // The reader thread keeps draining stdout until bluetoothctl exits, so a
+    // still-chatty session can't block on a full pipe. The reap is bounded
+    // all the same: a session that ignores "quit" is killed.
     drop(stdin);
-    drop(stdout);
-    let _ = child.wait();
-    CHILD_PID.store(0, Ordering::SeqCst);
-    Ok(success)
+    let _ = wait_within(&mut child, Duration::from_secs(3));
+    Ok(if success {
+        PairOutcome::Paired
+    } else if stalled {
+        PairOutcome::Stalled
+    } else {
+        PairOutcome::Refused
+    })
 }
 
 /// Digits following "Confirm passkey".
@@ -616,10 +938,20 @@ pub fn group_discovered(items: &[Discovered]) -> Vec<DiscoveredGroup> {
 /// UI thread. Without it every address looks stable and nothing groups.
 pub fn fill_addr_kinds(items: &mut [Discovered]) {
     for d in items.iter_mut() {
-        if d.addr == AddrKind::Unknown
-            && let Ok(i) = info(&d.mac)
-        {
-            d.addr = i.addr;
+        // Only ever runs on behalf of the scan picker; once the user has
+        // left it, the remaining lookups are just time the UI stays locked.
+        if scan_cancelled() {
+            break;
+        }
+        if d.addr != AddrKind::Unknown {
+            continue;
+        }
+        match info(&d.mac) {
+            Ok(i) => d.addr = i.addr,
+            // The daemon stopped answering; asking about the rest would
+            // only wait out the limit once per address.
+            Err(e) if is_timeout(&e) => break,
+            Err(_) => {}
         }
     }
 }
@@ -628,11 +960,21 @@ pub fn fill_addr_kinds(items: &mut [Discovered]) {
 /// per address, so it runs at pair time on a single group — never during the
 /// scan.
 pub fn rank_candidates(macs: &[String]) -> Vec<String> {
+    let mut silent = false;
     let mut scored: Vec<(u8, usize, String)> = macs
         .iter()
         .enumerate()
         .map(|(i, mac)| {
-            let info = info(mac).unwrap_or_default();
+            // Once the daemon has gone quiet, rank the rest as unknown
+            // rather than wait out the limit for each.
+            let info = if silent {
+                Info::default()
+            } else {
+                info(mac).unwrap_or_else(|e| {
+                    silent = is_timeout(&e);
+                    Info::default()
+                })
+            };
             (candidate_rank(info.audio, info.addr), i, mac.clone())
         })
         .collect();
@@ -656,7 +998,7 @@ fn candidate_rank(audio: AudioKind, addr: AddrKind) -> u8 {
 }
 
 pub fn connect(mac: &str) -> bool {
-    btctl(&["connect", mac]).0
+    btctl_action(&["connect", mac]).0
 }
 
 /// A2DP Audio Sink — the profile that carries classic playback.
@@ -678,11 +1020,21 @@ pub struct AudioLink {
 /// Look a device up in BlueZ's object tree. None when `busctl` is missing or
 /// the device is unknown — callers then fall back to plain `bluetoothctl`.
 pub fn audio_link(mac: &str) -> Option<AudioLink> {
-    let (ok, out, _) = run("busctl", &["--system", "--list", "tree", "org.bluez"]);
-    if !ok {
-        return None;
+    audio_link_checked(mac).ok().flatten()
+}
+
+/// `audio_link`, but an unanswered query is an Err rather than "unknown", for
+/// callers that would otherwise keep asking.
+fn audio_link_checked(mac: &str) -> Result<Option<AudioLink>, String> {
+    let (ok, out, err) = query("busctl", &["--system", "--list", "tree", "org.bluez"]);
+    if is_timeout(&err) {
+        return Err(err);
     }
-    parse_audio_link(&out, mac)
+    Ok(if ok {
+        parse_audio_link(&out, mac)
+    } else {
+        None
+    })
 }
 
 /// From `busctl --list tree org.bluez` (one object path per line).
@@ -737,9 +1089,15 @@ pub fn connect_a2dp(link: &AudioLink, mac: &str) -> Result<(), String> {
         if is_transient_connect_error(&reason) {
             for _ in 0..8 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                if audio_link(mac).is_some_and(|l| l.transport) {
-                    up = true;
-                    break;
+                match audio_link_checked(mac) {
+                    Ok(Some(link)) if link.transport => {
+                        up = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    // Unanswered: every further look would cost the full
+                    // query limit, eight times over.
+                    Err(_) => break,
                 }
             }
         }
@@ -769,6 +1127,7 @@ fn connect_profile(path: &str, uuid: &str) -> Result<(), String> {
             "s",
             uuid,
         ],
+        ACTION_TIMEOUT,
     );
     if ok {
         Ok(())
@@ -860,23 +1219,23 @@ pub fn toggle_action(
 }
 
 pub fn disconnect(mac: &str) -> bool {
-    btctl(&["disconnect", mac]).0
+    btctl_action(&["disconnect", mac]).0
 }
 
 pub fn pair(mac: &str) -> bool {
-    btctl(&["pair", mac]).0
+    btctl_action(&["pair", mac]).0
 }
 
 pub fn trust(mac: &str) -> bool {
-    btctl(&["trust", mac]).0
+    btctl_action(&["trust", mac]).0
 }
 
 pub fn untrust(mac: &str) -> bool {
-    btctl(&["untrust", mac]).0
+    btctl_action(&["untrust", mac]).0
 }
 
 pub fn remove(mac: &str) -> bool {
-    btctl(&["remove", mac]).0
+    btctl_action(&["remove", mac]).0
 }
 
 /// "Device <MAC> <name>" → (mac, name). Other lines → None.
@@ -914,6 +1273,63 @@ mod tests {
         /org/bluez/hci0/dev_A0_B0_BD_F3_BA_41/sep1/fd0\n\
         /org/bluez/hci0/dev_A0_B0_BD_F3_BA_41/sep2\n\
         /org/bluez/hci0/set_f3bdb0a07ebaf3bdb0a041baf3bdb0a0\n";
+
+    #[test]
+    fn a_silent_helper_is_cut_off_and_says_so() {
+        // `sleep` stands in for bluetoothctl waiting on a daemon that never
+        // answers.
+        let start = Instant::now();
+        let (ok, _, err) = run("sleep", &["30"], Duration::from_millis(200));
+        assert!(!ok);
+        assert!(is_timeout(&err), "got {err:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // An ordinary failure is not a timeout.
+        let (ok, _, err) = run("false", &[], Duration::from_secs(5));
+        assert!(!ok);
+        assert!(!is_timeout(&err));
+        // Nor is a helper that could not be started.
+        let (ok, _, err) = run("bluerat-no-such-helper", &[], Duration::from_secs(5));
+        assert!(!ok);
+        assert!(!is_timeout(&err));
+    }
+
+    #[test]
+    fn a_scan_wrapper_that_dies_at_once_is_told_apart_from_an_empty_scan() {
+        let never = || false;
+        // `false` stands in for a stdbuf that exists but cannot load its
+        // library: immediate error exit, nothing read.
+        let end = scan_attempt(&["false"], 10, &[], &never, &mut |_| {}).unwrap();
+        assert!(end.died_at_once);
+        // A clean exit with no finds is a real, empty scan.
+        let end = scan_attempt(&["true"], 10, &[], &never, &mut |_| {}).unwrap();
+        assert!(end.completed && !end.died_at_once);
+        // Not installed at all: nothing to judge, try the next spelling.
+        assert!(scan_attempt(&["bluerat-no-such-helper"], 10, &[], &never, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_scan_ends_promptly_and_says_so() {
+        let start = Instant::now();
+        let end = scan_attempt(&["sleep", "30"], 10, &[], &|| true, &mut |_| {}).unwrap();
+        assert!(!end.completed);
+        assert!(!end.died_at_once);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn output_larger_than_a_pipe_buffer_is_not_a_timeout() {
+        // 300 KiB, well past the 64 KiB a pipe holds: a runner that read
+        // only after exit would stall here until the limit.
+        let start = Instant::now();
+        let (ok, out, _) = run(
+            "sh",
+            &["-c", "head -c 307200 /dev/zero | tr '\\0' x"],
+            Duration::from_secs(20),
+        );
+        assert!(ok);
+        assert_eq!(out.len(), 307_200);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn finds_a_device_and_its_transport_in_the_tree() {

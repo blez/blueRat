@@ -51,6 +51,8 @@ important chips drop out, and `?` opens the full list.
 
 - `bluetoothctl` (bluez) — required
 - `pactl` (pulseaudio-utils / pipewire-pulse) — optional, for audio routing
+- `stdbuf` (coreutils) — optional, lets devices appear in the scan picker
+  as they are found instead of all at once when the scan ends
 - `busctl` (systemd) — optional, used to connect a headset's A2DP profile
   directly; without it blueRat falls back to plain `bluetoothctl connect`
 - a Bluetooth audio backend — this is the one people miss, because without

@@ -60,10 +60,6 @@ pub struct App {
     pub pending: u32,
     /// When the worker last went idle — drives the auto-refresh cadence.
     pub last_done: Instant,
-    /// One-shot: drop the next `Msg::ScanResults`. Set when the user closes
-    /// the picker (or queues a pair) mid-scan, so the scan's final list can't
-    /// yank them back into a view they already left.
-    pub ignore_scan_results: bool,
     /// The key-binding popup, shown by `?`. It is an overlay rather than a
     /// `View`: it can appear over any of them, and replacing the view would
     /// throw away its state — a running scan's results, loaded device info,
@@ -88,7 +84,6 @@ impl App {
             filtering: false,
             pending: 0,
             last_done: Instant::now(),
-            ignore_scan_results: false,
             help: false,
             help_scroll: 0,
             tick: 0,
@@ -171,7 +166,6 @@ impl App {
                     .min(vis.len().saturating_sub(1));
             }
             Msg::ScanStarted => {
-                self.ignore_scan_results = false;
                 self.view = View::ScanResults {
                     items: Vec::new(),
                     selected: 0,
@@ -194,40 +188,44 @@ impl App {
                 }
             }
             Msg::ScanResults(new_items) => {
-                // The user closed the picker (or already picked a device)
-                // mid-scan — the scan's final list must not reopen it.
-                if self.ignore_scan_results {
-                    self.ignore_scan_results = false;
+                // A scan's final list only refreshes the picker it belongs
+                // to. If the user closed it, or already picked a device,
+                // there is nothing to refresh and it must not be reopened.
+                // Judged from the view itself rather than a "drop the next
+                // list" flag: a flag set when no list was coming would eat
+                // the pair-failure reopen instead.
+                let View::ScanResults { items, selected } = &self.view else {
+                    return;
+                };
+                if new_items.is_empty() {
+                    if items.is_empty() {
+                        // Empty scan, empty picker: nothing to choose from.
+                        self.view = View::DeviceList;
+                    }
                     return;
                 }
-                if !new_items.is_empty() {
-                    // The final list arrives in bluetoothd cache order, not
-                    // stream order — re-anchor the cursor by name (the rows
-                    // are grouped by it) so it stays on the device the user
-                    // highlighted.
-                    let anchor = self
-                        .scan_groups()
-                        .get(match &self.view {
-                            View::ScanResults { selected, .. } => *selected,
-                            _ => 0,
-                        })
-                        .map(|g| g.name.clone());
-                    let selected = anchor
-                        .and_then(|name| {
-                            bt::group_discovered(&new_items)
-                                .iter()
-                                .position(|g| g.name == name)
-                        })
-                        .unwrap_or(0);
-                    self.view = View::ScanResults {
-                        items: new_items,
-                        selected,
-                    };
-                } else if matches!(&self.view, View::ScanResults { items, .. } if items.is_empty())
-                {
-                    // Empty scan, empty picker: nothing to choose from.
-                    self.view = View::DeviceList;
-                }
+                // The final list arrives in bluetoothd cache order, not
+                // stream order — re-anchor the cursor by name (the rows are
+                // grouped by it) so it stays on the device the user
+                // highlighted.
+                let anchor = bt::group_discovered(items)
+                    .get(*selected)
+                    .map(|g| g.name.clone());
+                let selected = anchor
+                    .and_then(|name| {
+                        bt::group_discovered(&new_items)
+                            .iter()
+                            .position(|g| g.name == name)
+                    })
+                    .unwrap_or(0);
+                self.view = View::ScanResults {
+                    items: new_items,
+                    selected,
+                };
+            }
+            Msg::PickerReopen(items) => {
+                // Explicitly asked for, so it opens whatever the view is.
+                self.view = View::ScanResults { items, selected: 0 };
             }
             Msg::Status(s, tone) => self.push_log(s, tone),
             Msg::Progress(s) => self.progress = Some(s),
@@ -378,7 +376,10 @@ impl App {
                         }
                     }
                     View::ScanResults { .. } => {
-                        self.ignore_scan_results = true;
+                        // Leaving the picker ends the scan behind it; left
+                        // running, it would keep every other key locked for
+                        // the rest of its ten seconds.
+                        bt::cancel_scan();
                         self.view = View::DeviceList;
                     }
                     _ => self.view = View::DeviceList,
@@ -393,12 +394,14 @@ impl App {
                             name: g.name.clone(),
                             others: items.clone(),
                         };
-                        self.ignore_scan_results = true;
                         self.view = View::DeviceList;
                         self.begin("Pairing…");
                         // Cut the running scan short; the worker then moves
-                        // straight on to the queued pair.
-                        bt::kill_running_child();
+                        // straight on to the queued pair. Harmless when the
+                        // scan has in fact already ended (the picker stays
+                        // "busy" for a moment after): the request is dropped
+                        // when the next scan begins.
+                        bt::cancel_scan();
                         return Some(cmd);
                     }
                 }
@@ -493,9 +496,6 @@ impl App {
                 };
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => {
-                        // A straggling final scan list must not reopen the
-                        // picker the user just closed.
-                        self.ignore_scan_results = true;
                         self.view = View::DeviceList;
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
@@ -685,11 +685,11 @@ mod tests {
         let mut app = scanning_app();
         app.handle_key(key(KeyCode::Esc));
         assert!(matches!(app.view, View::DeviceList));
-        app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
-        assert!(matches!(app.view, View::DeviceList));
-        // The suppression is one-shot: a pair-failure reopen still works.
-        app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
-        assert!(matches!(app.view, View::ScanResults { .. }));
+        // Not once, and not on a second delivery either.
+        for _ in 0..2 {
+            app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
+            assert!(matches!(app.view, View::DeviceList));
+        }
     }
 
     #[test]
@@ -702,6 +702,53 @@ mod tests {
         // The scan's own final list is dropped; the pairing runs next.
         app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
         assert!(matches!(app.view, View::DeviceList));
+        // …and when that pairing fails, the picker comes back.
+        app.handle_msg(Msg::PickerReopen(vec![disc("11:11:11:11:11:11", "Buds A")]));
+        assert!(matches!(app.view, View::ScanResults { .. }));
+    }
+
+    /// The scan has ended and delivered its list, but the picker is still
+    /// "busy" for a moment while the device list refreshes. Enter there used
+    /// to arm a drop-the-next-list flag with no list coming, which then ate
+    /// the pair-failure reopen: the log said "pick a device to retry, Esc to
+    /// leave", no picker appeared, and Esc quit the app.
+    #[test]
+    fn a_failed_pairing_started_after_the_scan_ended_reopens_the_picker() {
+        let mut app = scanning_app();
+        let found = vec![disc("11:11:11:11:11:11", "Buds A")];
+        app.handle_msg(Msg::ScanResults(found.clone()));
+        assert!(app.busy.is_some(), "no OpDone yet");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_some());
+        assert!(matches!(app.view, View::DeviceList));
+        app.handle_msg(Msg::PickerReopen(found));
+        assert!(matches!(app.view, View::ScanResults { .. }));
+    }
+
+    /// Same window, one step later: Enter on a picker that a failed pairing
+    /// just reopened, before that operation has reported done.
+    #[test]
+    fn retrying_from_a_reopened_picker_can_reopen_it_again() {
+        let mut app = scanning_app();
+        let found = vec![disc("11:11:11:11:11:11", "Buds A")];
+        app.handle_msg(Msg::ScanResults(found.clone()));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_msg(Msg::PickerReopen(found.clone()));
+        assert!(app.busy.is_some());
+        assert!(app.handle_key(key(KeyCode::Enter)).is_some());
+        assert!(matches!(app.view, View::DeviceList));
+        app.handle_msg(Msg::PickerReopen(found));
+        assert!(matches!(app.view, View::ScanResults { .. }));
+    }
+
+    #[test]
+    fn closing_an_idle_picker_stays_closed() {
+        let mut app = scanning_app();
+        app.handle_msg(Msg::ScanResults(vec![disc("11:11:11:11:11:11", "Buds A")]));
+        app.handle_msg(Msg::OpDone);
+        assert!(app.busy.is_none());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.view, View::DeviceList));
+        assert!(!app.quit);
     }
 
     /// One pair of earbuds advertising three addresses must be one row, and

@@ -177,7 +177,7 @@ fn main() {
             let _ = cmd_tx.send(Cmd::AutoRefresh);
         }
         if let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
-            bt::kill_running_child();
+            bt::kill_running_children();
             restore_terminal();
             eprintln!("draw error: {e}");
             exit(1);
@@ -185,6 +185,6 @@ fn main() {
     }
     // Don't orphan a blocking bluetoothctl call (e.g. a 10s scan that would
     // keep the adapter in discovery mode after we're gone).
-    bt::kill_running_child();
+    bt::kill_running_children();
     restore_terminal();
 }
