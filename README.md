@@ -41,11 +41,17 @@ just the tools you already have, with a fast keyboard-driven interface on top.
 | `x` / `Del`            | remove device (confirmation)                                  |
 | `d`                    | audio diagnostics for the host + selected device               |
 | `r`                    | refresh                                                       |
+| `+` / `-` / `0`        | zoom the terminal font in / out / back to normal (remembered) |
 | `?`                    | all key bindings                                              |
 | `q` / `Esc` / `Ctrl-C` | quit / back (Esc clears the filter first)                     |
 
 The bottom border shows as many of these as fit; on a narrow window the least
 important chips drop out, and `?` opens the full list.
+
+Zoom works by asking the terminal itself, which only some allow: GNOME
+Terminal and Alacritty, on X11 (it needs `xprop`, plus `gdbus` for GNOME
+Terminal). Elsewhere `+` says so, and the terminal's own zoom keys still work.
+The level is kept in `~/.config/bluerat/zoom`.
 
 ## Requirements
 

@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::bt::{self, Device, Discovered, DiscoveredGroup};
 use crate::worker::{Cmd, Msg, Tone};
+use crate::zoom::ZoomRequest;
 
 /// Info/Ok log entries disappear this long after being pushed. Warn/Err
 /// entries stay until the next operation starts (their instructions remain
@@ -71,6 +72,11 @@ pub struct App {
     /// as state rather than acted on here so key handling touches nothing
     /// outside the app — which is also what keeps its tests self-contained.
     pub cancel_scan: bool,
+    /// A font-zoom key was pressed, for the main loop to act on. Like
+    /// `cancel_scan`, kept as state so key handling stays self-contained.
+    pub zoom_request: Option<ZoomRequest>,
+    /// The zoom line currently in the log, if any; see `note_zoom`.
+    zoom_note: Option<String>,
     pub tick: u64,
     pub quit: bool,
 }
@@ -91,6 +97,8 @@ impl App {
             help: false,
             help_scroll: 0,
             cancel_scan: false,
+            zoom_request: None,
+            zoom_note: None,
             tick: 0,
             quit: false,
         }
@@ -119,6 +127,20 @@ impl App {
         if self.log.len() > LOG_MAX {
             self.log.remove(0);
         }
+    }
+
+    /// Show the outcome of a zoom key in the log. It replaces the previous
+    /// zoom line rather than adding to it, and is always the kind that
+    /// expires: a few presses of `+` must not push a pinned warning — the
+    /// one with instructions still to act on — out of a four-line log, nor
+    /// leave "limit reached" sitting there until the next operation.
+    pub fn note_zoom(&mut self, line: String) {
+        if let Some(old) = self.zoom_note.take() {
+            self.log
+                .retain(|(s, tone, _)| !(*tone == Tone::Info && *s == old));
+        }
+        self.zoom_note = Some(line.clone());
+        self.push_log(line, Tone::Info);
     }
 
     /// Mark a user-visible operation as started. The user is acting again,
@@ -313,6 +335,30 @@ impl App {
                 _ => {}
             }
             return None;
+        }
+
+        // Zoom works mid-operation and over the other popups, so it is
+        // handled ahead of the help overlay, the busy gate and the remove
+        // popup (which would otherwise take any key but `y` as "no"). Text
+        // entry comes first, though: `-` and digits belong in a filter, and
+        // the pairing prompt above keeps the keyboard to itself. Plain keys
+        // only — Ctrl/Alt chords with these are the terminal's own zoom, and
+        // answering them too would zoom twice.
+        if !self.filtering
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            let request = match key.code {
+                KeyCode::Char('+') | KeyCode::Char('=') => Some(ZoomRequest::In),
+                KeyCode::Char('-') => Some(ZoomRequest::Out),
+                KeyCode::Char('0') => Some(ZoomRequest::Reset),
+                _ => None,
+            };
+            if request.is_some() {
+                self.zoom_request = request;
+                return None;
+            }
         }
 
         // The help overlay swallows keys while it is up, ahead of the busy
@@ -842,6 +888,113 @@ mod tests {
         match app.handle_key(key(KeyCode::Char('d'))) {
             Some(Cmd::Doctor { device }) => assert!(device.is_none()),
             _ => panic!("d should run host-only diagnostics"),
+        }
+    }
+
+    #[test]
+    fn zoom_keys_ask_for_a_zoom_and_nothing_else() {
+        let mut app = app_with_devices();
+        for (code, want) in [
+            (KeyCode::Char('+'), ZoomRequest::In),
+            // Same key without Shift on most layouts.
+            (KeyCode::Char('='), ZoomRequest::In),
+            (KeyCode::Char('-'), ZoomRequest::Out),
+            (KeyCode::Char('0'), ZoomRequest::Reset),
+        ] {
+            assert!(app.handle_key(key(code)).is_none());
+            assert_eq!(app.zoom_request.take(), Some(want));
+        }
+        assert!(matches!(app.view, View::DeviceList));
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn zoom_feedback_replaces_itself_and_leaves_pinned_warnings_alone() {
+        let mut app = app_with_devices();
+        app.push_log("Pairing failed: Buds — pick a device".into(), Tone::Err);
+        app.push_log("no audio sink: …".into(), Tone::Warn);
+        for n in 1..=6 {
+            app.note_zoom(format!("Zoom +{n}"));
+        }
+        let lines: Vec<&str> = app.log.iter().map(|(s, _, _)| s.as_str()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Pairing failed: Buds — pick a device",
+                "no audio sink: …",
+                "Zoom +6"
+            ]
+        );
+        // Even "limit reached" is the expiring kind.
+        app.note_zoom("Zoom limit reached".into());
+        assert!(
+            app.log
+                .iter()
+                .any(|(s, tone, _)| s == "Zoom limit reached" && *tone == Tone::Info)
+        );
+        assert!(!app.log.iter().any(|(s, _, _)| s == "Zoom +6"));
+    }
+
+    #[test]
+    fn terminal_zoom_chords_are_not_answered_twice() {
+        let mut app = app_with_devices();
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ['-', '=', '+', '0'] {
+                app.handle_key(KeyEvent::new(KeyCode::Char(c), modifiers));
+                assert_eq!(app.zoom_request, None, "{modifiers:?}-{c}");
+            }
+        }
+        // Shift is how `+` is typed on most layouts.
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT));
+        assert_eq!(app.zoom_request.take(), Some(ZoomRequest::In));
+    }
+
+    #[test]
+    fn zoom_works_mid_operation_and_over_popups() {
+        // Busy: the gate that drops unknown keys must not drop these.
+        let mut app = app_with_devices();
+        app.begin("Updating trust…");
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.zoom_request.take(), Some(ZoomRequest::In));
+
+        // The remove popup takes any key but `y` as "no" — except these.
+        let mut app = app_with_devices();
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Char('-')));
+        assert_eq!(app.zoom_request.take(), Some(ZoomRequest::Out));
+        assert!(matches!(app.view, View::ConfirmRemove { .. }));
+
+        // Over the help overlay, which stays up.
+        let mut app = app_with_devices();
+        app.handle_key(key(KeyCode::Char('?')));
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.zoom_request.take(), Some(ZoomRequest::In));
+        assert!(app.help);
+    }
+
+    #[test]
+    fn zoom_keys_are_text_where_text_is_being_typed() {
+        // A device name can contain a dash or a digit.
+        let mut app = app_with_devices();
+        app.handle_key(key(KeyCode::Char('/')));
+        for c in ['-', '0', '+', '='] {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.filter, "-0+=");
+        assert_eq!(app.zoom_request, None);
+
+        // And a PIN is made of digits.
+        let mut app = app_with_devices();
+        app.begin("Pairing…");
+        app.handle_msg(Msg::PairPrompt {
+            pin: true,
+            passkey: String::new(),
+        });
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.zoom_request, None);
+        match &app.view {
+            View::PairPrompt { input, .. } => assert_eq!(input, "0"),
+            _ => panic!("the prompt should still be up"),
         }
     }
 

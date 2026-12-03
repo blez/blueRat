@@ -131,7 +131,7 @@ use HelpRow::{Key, Section};
 /// The full binding list behind `?`. The border row above is a deliberately
 /// shortened subset, so this is the authoritative one and the place to add a
 /// new key.
-const HELP: [HelpRow; 21] = [
+const HELP: [HelpRow; 24] = [
     Section("Navigation"),
     Key("j / ↓", "move down"),
     Key("k / ↑", "move up"),
@@ -149,6 +149,9 @@ const HELP: [HelpRow; 21] = [
     Key("/", "filter by name"),
     Key("i", "device details"),
     Key("?", "this list"),
+    Section("Display"),
+    Key("+ / -", "zoom the terminal font in / out"),
+    Key("0", "zoom back to normal"),
     Section("Leaving"),
     Key("Esc", "back — clears the filter first"),
     Key("q", "quit (back, in a popup)"),

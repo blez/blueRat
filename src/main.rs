@@ -6,6 +6,7 @@ mod bt;
 mod diag;
 mod ui;
 mod worker;
+mod zoom;
 
 use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio, exit};
@@ -45,9 +46,11 @@ fn emit(seq: &str) {
 }
 
 /// Leave the terminal as we found it: default background back to the
-/// profile's, then ratatui's own cleanup (raw mode, alternate screen).
+/// profile's and the window title back to what it was, then ratatui's own
+/// cleanup (raw mode, alternate screen).
 fn restore_terminal() {
     emit(ui::CANVAS_OFF);
+    emit(zoom::TITLE_OFF);
     ratatui::restore();
 }
 
@@ -148,10 +151,16 @@ fn main() {
     // background we are about to change has to be handed back there too.
     let ratatui_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // A window left zoomed would be zoomed again by the next run.
+        zoom::undo_all();
         emit(ui::CANVAS_OFF);
+        emit(zoom::TITLE_OFF);
         ratatui_hook(info);
     }));
     emit(&ui::canvas_on());
+    // The title is also how zoom recognises this app's own window.
+    emit(&zoom::title_on());
+    let mut zoom = zoom::Zoom::load();
     while !app.quit {
         if event::poll(Duration::from_millis(100)).unwrap_or(false)
             && let Ok(Event::Key(key)) = event::read()
@@ -170,6 +179,12 @@ fn main() {
         if std::mem::take(&mut app.cancel_scan) {
             bt::cancel_scan();
         }
+        if let Some(request) = app.zoom_request.take() {
+            let line = zoom.change(request).unwrap_or_else(|line| line);
+            app.note_zoom(line);
+        }
+        // Applies the remembered zoom once the window can be identified.
+        zoom.startup_tick();
         while let Ok(msg) = msg_rx.try_recv() {
             app.handle_msg(msg);
         }
@@ -183,6 +198,7 @@ fn main() {
         }
         if let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
             bt::kill_running_children();
+            zoom.restore();
             restore_terminal();
             eprintln!("draw error: {e}");
             exit(1);
@@ -191,5 +207,8 @@ fn main() {
     // Don't orphan a blocking bluetoothctl call (e.g. a 10s scan that would
     // keep the adapter in discovery mode after we're gone).
     bt::kill_running_children();
+    // The level is remembered in a file; the window itself goes back to how
+    // it was, in case it is a shell that outlives us.
+    zoom.restore();
     restore_terminal();
 }
